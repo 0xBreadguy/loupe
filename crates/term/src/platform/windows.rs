@@ -343,6 +343,9 @@ pub fn enter_raw() -> io::Result<Restorer> {
         checked(unsafe { SetConsoleMode(output, raw_output(saved.output.mode)) })?;
         checked(unsafe { SetConsoleCP(CP_UTF8) })?;
         checked(unsafe { SetConsoleOutputCP(CP_UTF8) })?;
+        // Wine's programs/conhost/conhost.c starts its Unix tty reader on the first input
+        // query. Prime it before waiting, when there may be no queued records yet.
+        pending_records(input)?;
         // Even if ENTER_TERM is only partly written, attempt to leave the screen.
         saved.entered = true;
         write_handle(output, ENTER_TERM)?;
@@ -534,13 +537,18 @@ pub fn read_input() -> io::Result<(Vec<u8>, bool)> {
     })
 }
 
+fn pending_records(input: HANDLE) -> io::Result<u32> {
+    let mut available = 0;
+    checked(unsafe { GetNumberOfConsoleInputEvents(input, &mut available) })?;
+    Ok(available)
+}
+
 fn read_records(decoder: &mut Input, bytes: &mut Vec<u8>) -> io::Result<()> {
     let input = std_handle(STD_INPUT_HANDLE);
     let mut records = [INPUT_RECORD::default(); 256];
     loop {
         // ReadConsoleInputW blocks if the buffer is empty. The presenter is its only reader.
-        let mut available = 0;
-        checked(unsafe { GetNumberOfConsoleInputEvents(input, &mut available) })?;
+        let available = pending_records(input)?;
         if available == 0 {
             return Ok(());
         }
