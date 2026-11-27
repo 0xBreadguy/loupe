@@ -96,7 +96,7 @@ fn setup(s: &mut State, h: &mut Host, wake: &Wake) {
         }
     }
     if h.db.is_some() {
-        if let Some(dir) = integration::hypr_dir() {
+        if let Some(dir) = integration::focus_dir() {
             s.t3_link = true;
             let (sender, receiver) = mpsc::channel();
             let (tx, rx) = mpsc::channel();

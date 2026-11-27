@@ -79,6 +79,11 @@ fn check_grids(file: &str) {
             }
             Some(_) => {
                 command.env_remove("HOME");
+                // On Windows labels fall back to the profile folder when `HOME` is unset
+                // (model.rs `label_home`); with no profile either, they behave as recorded.
+                for name in ["USERPROFILE", "HOMEDRIVE", "HOMEPATH"] {
+                    command.env_remove(name);
+                }
             }
             None => {
                 command.env("HOME", FIXED_HOME);
