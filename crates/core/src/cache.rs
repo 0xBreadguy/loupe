@@ -281,18 +281,7 @@ fn wal_header(_db: &Connection) -> Option<[u8; 48]> {
     None
 }
 
-pub(crate) fn handle_matches(db: &Connection, path: &Path) -> bool {
-    if db.path().is_none_or(|name| Path::new(name) != path) {
-        return false;
-    }
-    let mut moved: libc::c_int = 1;
-    // SAFETY: The live Connection owns this handle for the call's duration. HAS_MOVED
-    // writes only the provided int. Unsupported VFSes fail closed.
-    let result = unsafe {
-        ffi::sqlite3_file_control(db.handle(), c"main".as_ptr(), ffi::SQLITE_FCNTL_HAS_MOVED, (&mut moved as *mut libc::c_int).cast::<c_void>())
-    };
-    result == ffi::SQLITE_OK && moved == 0
-}
+pub(crate) use crate::fanout::handle_matches;
 
 fn data_version(db: &Connection) -> Option<i64> {
     db.query_row("PRAGMA main.data_version", [], |row| row.get(0)).ok()

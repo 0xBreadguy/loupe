@@ -324,3 +324,22 @@ mod tests {
         }
     }
 }
+
+/// Whether `db`'s main file is still the file at `path`: the connection was opened on that
+/// path and SQLite's `SQLITE_FCNTL_HAS_MOVED` reports it was not unlinked or replaced since.
+/// A VFS that does not answer fails closed (`false`). Shared by the fan-out and the Insights
+/// cache; it uses no operating-system call of its own, so every platform builds it.
+pub(crate) fn handle_matches(db: &Connection, path: &std::path::Path) -> bool {
+    use rusqlite::ffi;
+    use std::ffi::{c_int, c_void};
+    if db.path().is_none_or(|name| std::path::Path::new(name) != path) {
+        return false;
+    }
+    let mut moved: c_int = 1;
+    // SAFETY: The live Connection owns this handle for the call's duration. HAS_MOVED
+    // writes only the provided int. Unsupported VFSes fail closed.
+    let result = unsafe {
+        ffi::sqlite3_file_control(db.handle(), c"main".as_ptr(), ffi::SQLITE_FCNTL_HAS_MOVED, (&mut moved as *mut c_int).cast::<c_void>())
+    };
+    result == ffi::SQLITE_OK && moved == 0
+}

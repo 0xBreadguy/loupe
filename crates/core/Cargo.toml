@@ -19,5 +19,8 @@ rusqlite.workspace = true
 # The presenter's deterministic frame-stream check (`--frame-stream`) posts polls to a detached mailbox.
 frame-stream = []
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
 flate2 = "1"

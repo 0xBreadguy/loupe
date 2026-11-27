@@ -627,7 +627,7 @@ fn pin(db: &Connection, at: &Path) -> bool {
         && db
             .query_row(crate::fanout::PIN_SNAPSHOT, [], |_| Ok(()))
             .is_ok()
-        && crate::cache::handle_matches(db, at)
+        && crate::fanout::handle_matches(db, at)
 }
 
 enum Command {
@@ -793,7 +793,7 @@ pub(super) fn read(
             let after = data_version(&db)?;
             // Every connection has pinned: the same files as before the first one opened?
             let (last_files, last_written) = files(at)?;
-            if last_files != first_files || !crate::cache::handle_matches(&db, at) {
+            if last_files != first_files || !crate::fanout::handle_matches(&db, at) {
                 trace.moved = true;
                 return None;
             }
