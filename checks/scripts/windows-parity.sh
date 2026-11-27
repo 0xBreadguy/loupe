@@ -10,6 +10,8 @@
 # (capture-pane -e -p -N). Terminal transport bytes are covered separately by the CLI cases
 # with redirected stdout/stderr. --once has fixed columns, so the width cases check its
 # wrapping in terminals of different widths. tmux's own exit banner is disabled.
+# Under Wine the dashboard frames are reported as SKIP when both programs drew one but they
+# differ (Wine's console bridge); the quit step and every CLI case still pass or fail.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -263,6 +265,12 @@ dashboard() {
     fi
     if [[ $lx == 0 && $wx == 0 ]] && cmp -s linux.next windows.next; then
       row "dashboard/$step" PASS
+    elif [[ $lx == 0 && $wx == 0 && ${LOUPE_PARITY_WINE_FRAMES:-} != 1 ]]; then
+      # Both programs drew a settled frame. Wine 11's console bridge to a Unix pty passes
+      # part of the VT stream through as text, so its frames never match a real terminal's
+      # (programs/conhost/conhost.c). The frames are compared on real Windows instead, cell
+      # by cell, by crates/term/tests/conpty.rs. LOUPE_PARITY_WINE_FRAMES=1 makes this a FAIL.
+      row "dashboard/$step" 'SKIP (Wine console bridge; frames are checked on Windows by conpty.rs)'
     else
       row "dashboard/$step" "FAIL (frame readiness Linux=$lx Windows=$wx)"
       show_diff pane linux.next windows.next
