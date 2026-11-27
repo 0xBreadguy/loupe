@@ -89,7 +89,12 @@ pub(super) fn prose_measure(bytes: Bytes) -> String {
 // Keep both ends of a mount label so sibling volumes remain distinguishable.
 fn mount_label(path: &str, home: &str, cells: i32) -> String {
     let path = match path.strip_prefix(home) {
-        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
+        Some(rest)
+            if !home.is_empty()
+                && (rest.is_empty()
+                    || rest.starts_with('/')
+                    || (cfg!(windows) && rest.starts_with('\\'))) =>
+        {
             format!("~{rest}")
         }
         _ => path.to_owned(),
