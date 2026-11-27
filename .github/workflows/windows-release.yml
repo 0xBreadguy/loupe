@@ -1,0 +1,35 @@
+name: Windows release artifacts
+
+# Builds the Windows release archives and keeps them as this run's artifacts. Nothing is published.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build and package
+        shell: pwsh
+        run: checks/scripts/package-windows.ps1 -Target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.target }}
+          path: |
+            checks/generated/windows-release/${{ matrix.target }}/*.zip
+            checks/generated/windows-release/${{ matrix.target }}/SHA256SUMS
+          if-no-files-found: error

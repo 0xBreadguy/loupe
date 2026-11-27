@@ -30,7 +30,7 @@ bar.
 | --- | --- |
 | **Linux**, x86-64 and ARM | Supported. Linux archives are built on Ubuntu 22.04. See `BUILD-INFO` for the required glibc version. |
 | **macOS** 11 or later, Apple silicon and Intel | Preview. It runs, but there's no installer or menu bar item yet |
-| **Windows** | Not supported |
+| **Windows** 10 or 11, x86-64 and ARM | Supported; real-Windows verification TODO(windows-verify) |
 | **Bar widget** | Omarchy only |
 | **Terminals** | Anything with 256 colors or better. Checked in foot, kitty, Alacritty, Ghostty, WezTerm, VTE terminals and tmux |
 | **T3 Code** | The desktop app, on the same machine |

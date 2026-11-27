@@ -6,7 +6,7 @@ This file covers four jobs: installing it for someone, using its output to answe
 
 ## Installing it for someone
 
-It runs on Linux. T3 Code's desktop app must be on the same machine, because the dashboard reads its database. For macOS there is a preview build with no installer: follow [docs/install.md](docs/install.md#macos-preview) (download, unpack, run `./loupe-term --demo`, and copy the program onto `PATH` only if the person wants to keep it), and say that it is a preview. Windows is not supported yet.
+T3 Code's desktop app must be on the same machine, because the dashboard reads its database. It runs on Linux and Windows; real-Windows verification is still marked TODO(windows-verify) in the docs. For macOS there is a preview build with no installer: follow [docs/install.md](docs/install.md#macos-preview) (download, unpack, run `./loupe-term --demo`, and copy the program onto `PATH` only if the person wants to keep it), and say that it is a preview.
 
 **With a release archive.** No toolchain is needed. The [releases page](https://github.com/0xBreadguy/loupe/releases/latest) has one archive for x86-64 and one for ARM, and a `SHA256SUMS` file listing all release archives. Check the page for the newest version and use its number for `v`.
 
@@ -27,6 +27,14 @@ git clone https://github.com/0xBreadguy/loupe
 ./loupe/install.sh
 ```
 
+**On Windows.** Use PowerShell. Pick the architecture (`x86_64-pc-windows-msvc`, or `aarch64-pc-windows-msvc` on ARM), download the zip and `SHA256SUMS`, and compare `Get-FileHash` with the matching line before unpacking. Then run the installer from the unpacked folder:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 --binary .\loupe-term.exe
+```
+
+From source, clone and run the same `install.ps1` without `--binary`; this needs `cargo` and the Microsoft C++ build tools. The installer writes the program under `%LOCALAPPDATA%\Programs\loupe\`, the command `%LOCALAPPDATA%\Programs\bin\loupe.cmd`, and a Start-menu shortcut. It does not change the user PATH unless the person explicitly passed `--add-path`; if the bin folder is not on PATH, tell the person the printed command rather than editing their environment unasked. `--name NAME` installs beside another copy, and `--uninstall` removes exactly what that name wrote. Do not run the installer as administrator, and do not open T3 Code's database yourself.
+
 **On Omarchy, with the bar widget.**
 
 ```sh
@@ -34,7 +42,7 @@ omarchy plugin add https://github.com/0xBreadguy/loupe --enable
 ~/.config/omarchy/plugins/0xbreadguy.loupe/install.sh
 ```
 
-What the installer writes, all for the current user: the program in `~/.local/share/loupe/`, the command `~/.local/bin/loupe`, and a launcher entry. It adds no autostart, keybinding or window rule, and needs no root. `--name NAME` installs under another name beside an existing install. `--uninstall` removes what an install wrote and nothing else.
+On Linux the installer writes, all for the current user: the program in `~/.local/share/loupe/`, the command `~/.local/bin/loupe`, and a launcher entry; the Windows paths are the `%LOCALAPPDATA%` ones above. It adds no autostart, keybinding or window rule, and needs no root or administrator rights. `--name NAME` installs under another name beside an existing install. `--uninstall` removes what an install wrote and nothing else.
 
 Check the result without touching anyone's data:
 

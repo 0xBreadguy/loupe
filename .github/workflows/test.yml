@@ -22,7 +22,7 @@ on:
         type: boolean
         default: false
       windows:
-        description: Run the unverified Windows job
+        description: Run the Windows checks
         type: boolean
         default: false
 
@@ -112,7 +112,8 @@ jobs:
   portability-windows:
     if: github.event_name == 'workflow_dispatch' && inputs.windows
     runs-on: windows-latest
-    timeout-minutes: 10
+    # Compiling the release tests takes about 8 minutes on this runner (measured 2026-11-27).
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - name: Point T3CODE_HOME at an empty folder
@@ -128,8 +129,51 @@ jobs:
       - name: cargo check
         shell: bash
         run: cargo check --locked --all-targets
-      - name: cargo test
-        # Unverified on this OS. Delete this line once the step has gone green.
-        continue-on-error: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: oracle/package-lock.json
+      - name: Generate synthetic terminal fixtures
         shell: bash
-        run: cargo test --release --locked
+        run: |
+          npm ci --prefix oracle
+          node --experimental-ffi --disable-warning=ExperimentalWarning checks/scripts/fixtures.ts
+      - name: cargo test
+        shell: bash
+        run: cargo test --release --locked --no-fail-fast
+
+  # Cross-link the Windows target on Linux, so pull requests exercise the Windows-only code
+  # even when the slower real-Windows job is not ticked. llvm-mingw is pinned by version and hash.
+  portability-windows-cross:
+    if: github.event_name != 'workflow_dispatch' || inputs.windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Point T3CODE_HOME at an empty folder
+        run: echo "T3CODE_HOME=$RUNNER_TEMP/t3-home" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnullvm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - name: Install the pinned llvm-mingw cross toolchain
+        run: |
+          set -euo pipefail
+          version=20261117
+          archive="llvm-mingw-$version-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          sha256=e7a15a49a2ea95e9f3d8a9d0cfabe5052a4b10fb4777cc54de5a8c27b64bb701
+          curl -fLO "https://github.com/mstorsjo/llvm-mingw/releases/download/$version/$archive"
+          echo "$sha256  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          tar -xJf "$archive" -C "$RUNNER_TEMP/llvm-mingw"
+          root="$RUNNER_TEMP/llvm-mingw/llvm-mingw-$version-ucrt-ubuntu-22.04-x86_64"
+          {
+            echo "CC_x86_64_pc_windows_gnullvm=$root/bin/x86_64-w64-mingw32-clang"
+            echo "AR_x86_64_pc_windows_gnullvm=$root/bin/llvm-ar"
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=$root/bin/x86_64-w64-mingw32-clang"
+          } >> "$GITHUB_ENV"
+      - name: cargo build for x86_64-pc-windows-gnullvm
+        run: cargo build --release --locked --workspace --target x86_64-pc-windows-gnullvm
