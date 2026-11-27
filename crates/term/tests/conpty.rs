@@ -11,7 +11,7 @@ use loupe_core::{
     terminal::{Canvas, Cell},
     ui::draw_grid,
 };
-use loupe_term::{Screen, cells_match};
+use loupe_term::Screen;
 use screen::Terminal;
 use std::{
     ffi::{OsStr, OsString, c_void},
@@ -392,9 +392,9 @@ impl Session {
     }
 
     fn frame(&mut self, step: &str, want: &Canvas) {
-        self.until(|screen| cells_match(screen, want).is_ok());
+        self.until(|screen| conpty_cells_match(screen, want).is_ok());
         let screen = self.terminal.screen();
-        if let Err(first) = cells_match(screen, want) {
+        if let Err(first) = conpty_cells_match(screen, want) {
             let laid = lay_out(want, screen.method);
             let actual = rows(screen);
             let mut diff = String::new();
@@ -412,9 +412,7 @@ impl Session {
                 if let Some(i) = range.into_iter().find(|&i| {
                     let cell = &screen.cells[i];
                     let expected = laid.cells[i];
-                    cell.text != laid.cell_text(i).as_deref().unwrap_or("")
-                        || (cell.fg, cell.bg, cell.bold)
-                            != (expected.fg, expected.bg, expected.bold)
+                    cell_differs(cell, laid.cell_text(i).as_deref().unwrap_or(""), expected)
                 }) {
                     writeln!(
                         diff,
@@ -643,6 +641,34 @@ fn mouse_frames() {
     pty.quit();
 }
 
+/// `loupe_term::cells_match`, except that a blank cell is compared on its text, background
+/// and nothing else. ConPTY repaints runs of spaces with erase-character (ECH) and erase-line
+/// sequences, which carry only the background (microsoft/terminal, src/renderer/vt/paint.cpp,
+/// `_PaintBufferLineHelper`), so a space's foreground and weight never reach the host. Neither
+/// is visible. Every non-blank cell is compared exactly as on Unix.
+fn conpty_cells_match(screen: &Screen, canvas: &Canvas) -> Result<(), String> {
+    let laid = lay_out(canvas, screen.method);
+    if screen.w != laid.w || screen.h != laid.h {
+        return Err(format!("size {}x{} != {}x{}", screen.w, screen.h, laid.w, laid.h));
+    }
+    for (i, got) in screen.cells.iter().enumerate() {
+        let text = laid.cell_text(i).map(|t| t.into_owned()).unwrap_or_default();
+        if cell_differs(got, &text, laid.cells[i]) {
+            let (x, y) = (i % laid.w, i / laid.w);
+            return Err(format!("cell {x},{y}: got {got:?} want {text:?} {:?}", laid.cells[i]));
+        }
+    }
+    Ok(())
+}
+
+fn cell_differs(got: &loupe_term::ScreenCell, text: &str, want: loupe_core::cluster::LaidCell) -> bool {
+    if got.text != text || got.bg != want.bg {
+        return true;
+    }
+    let blank = text.is_empty() || text == " ";
+    !blank && (got.fg != want.fg || got.bold != want.bold)
+}
+
 fn contains(rows: &[String], text: &str) -> bool {
     rows.iter().any(|row| row.contains(text))
 }
@@ -662,7 +688,9 @@ fn demo_views() {
 
     pty.send(b"?");
     pty.view("Live help", |r| {
-        contains(r, "storage: disk use by project and thread")
+        // At 120 columns the help lays out in two columns and ends this line with an
+        // ellipsis; pty.rs checks the whole phrase at 80 columns.
+        contains(r, "storage: disk use by pro")
     });
     pty.escape();
     pty.view("close Live help", dashboard);

@@ -11,7 +11,16 @@ pub(super) fn validate_batch(cmd: &Command) -> Result<(), String> {
                 .all(|c| c.is_ascii_alphanumeric() || b" _-.:/\\=".contains(&c))
         })
     };
-    if !safe(cmd.get_program()) || !cmd.get_args().all(safe) {
+    // The script's own path reaches cmd.exe inside the double quotes std puts around it
+    // (`cmd.exe /e:ON /v:OFF /d /c ""<script>" <args>"`), where `& | < > ^ ( )` and spaces are
+    // literal and `!` is inert with delayed expansion off. Only `%` (expansion) and `"`
+    // (ending the quotes) are not. So a profile folder with `~` (8.3 short names such as
+    // `RUNNER~1`), parentheses or non-ASCII letters still works.
+    let safe_program = |s: &std::ffi::OsStr| {
+        s.to_str()
+            .is_some_and(|s| !s.chars().any(|c| c == '%' || c == '"' || c.is_control()))
+    };
+    if !safe_program(cmd.get_program()) || !cmd.get_args().all(safe) {
         return Err("t3.cmd cannot safely forward these arguments; use a trusted t3.exe".into());
     }
     Ok(())
@@ -137,7 +146,8 @@ mod tests {
 
     #[test]
     fn handoff_preserves_native_arguments_and_refuses_ambiguous_batch_arguments() {
-        let root = std::env::temp_dir().join(format!("loupe-handoff-{}", std::process::id()));
+        // `~`, a space, parentheses and a non-ASCII letter, as in real profile and short paths.
+        let root = std::env::temp_dir().join(format!("loupe-handoff~1 José ({})", std::process::id()));
         fs::create_dir(&root).unwrap();
         let bin = root.join("bin");
         fs::create_dir(&bin).unwrap();
