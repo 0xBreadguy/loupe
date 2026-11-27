@@ -316,6 +316,7 @@ fn the_focus_watcher_starts_and_stops() {
 /// watcher follows them as the Linux test follows Hyprland's events.
 #[test]
 fn the_focus_watcher_follows_t3_windows() {
+    use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::{
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
@@ -330,7 +331,7 @@ fn the_focus_watcher_follows_t3_windows() {
     let w = |text: &str| -> Vec<u16> { text.encode_utf16().chain(Some(0)).collect() };
     // Pump this thread's messages while waiting: the watcher reads the titles of these windows,
     // which for a window of its own process means a message to this thread.
-    let next = |rx: &mpsc::Receiver<Option<String>>| -> Option<String> {
+    let next = |rx: &mpsc::Receiver<Option<String>>, step: &str, windows: &[HWND]| -> Option<String> {
         let start = std::time::Instant::now();
         loop {
             // SAFETY: all-zero is a valid MSG.
@@ -345,7 +346,13 @@ fn the_focus_watcher_follows_t3_windows() {
             if let Ok(title) = rx.try_recv() {
                 return title;
             }
-            assert!(start.elapsed() < Duration::from_secs(5), "no title arrived");
+            if start.elapsed() >= Duration::from_secs(5) {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindowVisible};
+                // SAFETY: plain queries on window handles.
+                let visible: Vec<bool> = windows.iter().map(|&w| unsafe { IsWindowVisible(w) } != 0).collect();
+                let foreground = unsafe { GetForegroundWindow() };
+                panic!("{step}: no title arrived; visible {visible:?}; foreground {foreground:?}; windows {windows:?}");
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
     };
@@ -383,23 +390,23 @@ fn the_focus_watcher_follows_t3_windows() {
         ShowWindow(one, SW_SHOW);
         ShowWindow(one, SW_SHOW);
     }
-    assert_eq!(next(&rx).as_deref(), Some("p / One"));
+    assert_eq!(next(&rx, "show one", &[one]).as_deref(), Some("p / One"));
     // SAFETY: as above.
     unsafe { SetWindowTextW(one, w("p / One, renamed").as_ptr()) };
-    assert_eq!(next(&rx).as_deref(), Some("p / One, renamed"));
+    assert_eq!(next(&rx, "rename one", &[one]).as_deref(), Some("p / One, renamed"));
     let two = create("p / Two");
     // SAFETY: as above.
     unsafe {
         ShowWindow(two, SW_SHOW);
         SetForegroundWindow(two);
     }
-    assert_eq!(next(&rx).as_deref(), Some("p / Two"));
+    assert_eq!(next(&rx, "show two", &[one, two]).as_deref(), Some("p / Two"));
     // SAFETY: as above.
     unsafe { DestroyWindow(two) };
-    assert_eq!(next(&rx).as_deref(), Some("p / One, renamed"));
+    assert_eq!(next(&rx, "destroy two", &[one]).as_deref(), Some("p / One, renamed"));
     // SAFETY: as above.
     unsafe { DestroyWindow(one) };
-    assert_eq!(next(&rx), None);
+    assert_eq!(next(&rx, "destroy one", &[]), None);
     watcher.stop();
 }
 
