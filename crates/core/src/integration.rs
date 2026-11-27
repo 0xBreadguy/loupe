@@ -604,6 +604,20 @@ pub fn open_link(link: &str) -> io::Result<()> {
     crate::platform::open_url(link)
 }
 
+/// What to start the [`FocusWatcher`] with, when there is a window system to follow: the
+/// Hyprland folder on Linux; on Windows the watcher follows the desktop itself, needs no folder,
+/// and can always start. It is the caller's choice whether to start a watcher.
+pub fn focus_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        Some(PathBuf::new())
+    }
+    #[cfg(not(windows))]
+    {
+        hypr_dir()
+    }
+}
+
 /// This session's environment only. It is the caller's choice whether to start a watcher.
 pub fn hypr_dir() -> Option<PathBuf> {
     hypr_dir_for(
@@ -875,7 +889,7 @@ mod focus {
 }
 #[cfg(unix)]
 pub use focus::FocusWatcher;
-/// Off Unix the watcher is a stand-in whose `start` fails, so `Host` can still name the type.
+/// Windows follows T3's window with WinEvent hooks (`platform::windows::focus`).
 #[cfg(not(unix))]
 pub use crate::platform::FocusWatcher;
 
@@ -1078,6 +1092,10 @@ mod tests {
         .unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(temp.0.join("b.json"), temp.0.join("link.json")).unwrap();
+        // Windows lets an account make links only with developer mode or the privilege; where it
+        // may not, there is no link to skip.
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_file(temp.0.join("b.json"), temp.0.join("link.json"));
         let now = crate::model::ms(Some("2026-11-12T11:00:00Z")).unwrap();
         let p = usage(&temp.0, now);
         assert_eq!(

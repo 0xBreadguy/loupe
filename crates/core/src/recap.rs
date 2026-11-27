@@ -2495,19 +2495,23 @@ mod tests {
     }
 
     /// A private file source and cache for the worker tests.
-    #[cfg(unix)]
     struct WorkerFixture {
         dir: std::path::PathBuf,
         source: std::path::PathBuf,
     }
 
-    #[cfg(unix)]
     impl WorkerFixture {
         /// Write four runs, enough to make the file reader use more than one connection.
         fn new() -> Self {
-            let output = std::process::Command::new("mktemp").arg("-d").output().unwrap();
-            assert!(output.status.success());
-            let dir = std::path::PathBuf::from(std::str::from_utf8(&output.stdout).unwrap().trim_end());
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "loupe-recap-workers-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            // A folder left by an earlier process with this id (ids are reused) is replaced.
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
             let source = dir.join("recap.sqlite");
             let fixture = Self { dir, source };
             let db = by_hand();
@@ -2522,7 +2526,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     impl Drop for WorkerFixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
@@ -2530,7 +2533,6 @@ mod tests {
     }
 
     /// Check the worker queries directly so a serial retry cannot hide a setup failure.
-    #[cfg(unix)]
     #[test]
     fn recap_workers_prepare_each_timestamp_query() {
         let fixture = WorkerFixture::new();
