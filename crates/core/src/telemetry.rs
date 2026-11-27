@@ -19,6 +19,10 @@
 
 pub mod demo;
 pub mod gather;
+#[cfg(windows)]
+pub mod windows_files;
+#[cfg(windows)]
+mod windows_policy;
 
 use crate::model;
 use serde::Serialize;
@@ -41,6 +45,7 @@ pub enum Platform {
     Linux,
     #[serde(rename = "macos")]
     MacOs,
+    Windows,
     Other,
 }
 
@@ -2598,6 +2603,11 @@ fn evaluate_product_events(
         };
     }
 
+    let hosts_label = if inputs.platform == Platform::Windows {
+        r"%SystemRoot%\System32\drivers\etc\hosts"
+    } else {
+        "/etc/hosts"
+    };
     let nss_uses_files = match &inputs.nsswitch {
         Read::Ok { value, .. } => *value,
         _ => true,
@@ -2621,7 +2631,7 @@ fn evaluate_product_events(
                         stream: Some(StreamId::ProductEvents),
                         variable: None,
                         value: None,
-                        where_set: Some("/etc/hosts"),
+                        where_set: Some(hosts_label),
                         pr: None,
                         message: "The hosts entry stops delivery only. A VPN or DNS over HTTPS can get round it.".into(),
                         fix: None,
@@ -2674,10 +2684,10 @@ fn evaluate_product_events(
                     stream: Some(StreamId::ProductEvents),
                     variable: None,
                     value: Some(m.ip.clone()),
-                    where_set: Some("/etc/hosts"),
+                    where_set: Some(hosts_label),
                     pr: None,
                     message: format!(
-                        "/etc/hosts points {posthog_host} to {} (not a local sinkhole like 0.0.0.0 or 127.0.0.1).",
+                        "{hosts_label} points {posthog_host} to {} (not a local sinkhole like 0.0.0.0 or 127.0.0.1).",
                         m.ip
                     ),
                     fix: None,
@@ -2697,10 +2707,10 @@ fn evaluate_product_events(
                 stream: Some(StreamId::ProductEvents),
                 variable: None,
                 value: Some("t3.codes".into()),
-                where_set: Some("/etc/hosts"),
+                where_set: Some(hosts_label),
                 pr: None,
                 message: format!(
-                    "/etc/hosts blocks t3.codes, not {posthog_host} (hosts entries do not cover subdomains)."
+                    "{hosts_label} blocks t3.codes, not {posthog_host} (hosts entries do not cover subdomains)."
                 ),
                 fix: Some(format!("Add `0.0.0.0 {posthog_host}` or set T3CODE_TELEMETRY_ENABLED=false.")),
             });
@@ -3642,6 +3652,37 @@ fn build_fix_snippets(
             note: "T3 reads managed policy and env vars only when its server starts.".into(),
         }];
     }
+    if inputs.platform == Platform::Windows {
+        let policy = Snippet {
+            for_kind: "managed_policy",
+            heading: "MANAGED POLICY".into(),
+            command: "t3 policy check".into(),
+            note: r"Have an administrator set limits.telemetry to false in Group Policy or C:\Program Files\T3Code\policy.json, then restart T3 Code.".into(),
+        };
+        if service_managed == Some(true) {
+            return vec![
+                Snippet {
+                    for_kind: "service",
+                    heading: "SERVICE ENVIRONMENT".into(),
+                    command: "t3 service restart".into(),
+                    note: format!(
+                        "Set T3CODE_TELEMETRY_ENABLED=false in {} before restarting.",
+                        display_service_env_path(inputs)
+                    ),
+                },
+                policy,
+            ];
+        }
+        return vec![
+            policy,
+            Snippet {
+                for_kind: "shell_windows",
+                heading: "POWERSHELL SESSION".into(),
+                command: "$env:T3CODE_TELEMETRY_ENABLED = 'false'".into(),
+                note: "Start T3 Code from this PowerShell session to inherit the setting.".into(),
+            },
+        ];
+    }
     let service_env_path = display_service_env_path(inputs);
     let quoted_service_env = shell_quote_path(&service_env_path);
 
@@ -3751,6 +3792,7 @@ pub fn t3_handoff_prompt(report: &Report) -> (String, String) {
     let platform = match report.inputs.platform {
         Platform::Linux => "Linux",
         Platform::MacOs => "macOS",
+        Platform::Windows => "Windows",
         Platform::Other => "Other",
     };
     let server_state = match report.server.state {
@@ -4661,6 +4703,8 @@ mod tests {
             1_795_532_700_000.0,
             Some(dir.to_string_lossy().into_owned()),
         );
+        // The injected paths model a Linux Hyprland desktop on every test host.
+        inputs.platform = Platform::Linux;
         assert!(inputs.omarchy_hypr_detected);
         let de = inputs.desktop_env.as_ref().expect("hyprland.lua detected");
         assert!(de.source_label.ends_with("hyprland.lua"), "{}", de.source_label);

@@ -1,6 +1,6 @@
 //! Bounded, zero-secret local file gathering and cheap stat-based fingerprinting.
 //!
-//! This is the ONLY module in `telemetry` that touches the filesystem or process table.
+//! Windows-specific handle and registry access lives in the sibling Windows modules.
 //! Every path and system call is injected via [`Paths`], `var`, and [`System`] so tests
 //! never open `~/.t3`, `/etc/t3code/policy.json`, or `/etc/hosts` on the host.
 //!
@@ -17,7 +17,9 @@ use crate::platform::{ProcStat, ProcessAlive};
 use crate::product::{self, Environment, PLATFORM_HOME_RULES};
 use serde::Deserialize;
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -65,13 +67,17 @@ impl Paths {
         };
         let macos_managed_prefs = cfg!(target_vendor = "apple")
             .then(|| PathBuf::from("/Library/Managed Preferences/com.t3tools.t3code.plist"));
-        let hosts = if cfg!(windows) {
-            PathBuf::from(r"C:\Windows\System32\drivers\etc\hosts")
-        } else {
-            PathBuf::from("/etc/hosts")
-        };
+        #[cfg(windows)]
+        let hosts = super::windows_files::hosts_path();
+        #[cfg(unix)]
+        let hosts = PathBuf::from("/etc/hosts");
         let nsswitch = cfg!(target_os = "linux").then(|| PathBuf::from("/etc/nsswitch.conf"));
-        let home_dir = env.home.as_ref().map(PathBuf::from);
+        // Only Unix shell startup files use this root.
+        let home_dir = env
+            .home
+            .as_ref()
+            .filter(|_| !cfg!(windows))
+            .map(PathBuf::from);
         let config_dir = if cfg!(target_os = "linux") {
             std::env::var_os("XDG_CONFIG_HOME")
                 .filter(|v| !v.is_empty())
@@ -168,6 +174,10 @@ pub fn fingerprint(paths: &Paths, runtime_pid: Option<u32>, sys: &dyn System) ->
         sig_under_root_nofollow(&paths.data_folder, &["userdata", "anonymous-id"]),
         system_file_sig(&paths.hosts),
     ];
+    #[cfg(windows)]
+    if paths.policy == Path::new(super::windows_policy::FILE_PATH) {
+        files.extend(super::windows_policy::fingerprint());
+    }
     if let Some(nss) = &paths.nsswitch {
         files.push(system_file_sig(nss));
     }
@@ -207,6 +217,11 @@ fn system_file_sig(path: &Path) -> Option<(u64, u64, i128, u64)> {
         }
         return file_sig(&canon, false);
     }
+    #[cfg(windows)]
+    {
+        sig_from_meta(&super::windows_files::metadata(path)?)
+    }
+    #[cfg(unix)]
     file_sig(path, true)
 }
 
@@ -250,6 +265,10 @@ fn stamp_from_meta(meta: &fs::Metadata) -> Stamp {
 }
 
 fn shorten(path: &Path, home: Option<&str>) -> String {
+    #[cfg(windows)]
+    if let Some(rest) = home.and_then(|h| path.strip_prefix(h).ok()) {
+        return Path::new("~").join(rest).display().to_string();
+    }
     let raw = path.to_string_lossy();
     if let Some(h) = home.filter(|h| h.len() > 1) {
         let prefix = format!("{h}/");
@@ -268,6 +287,8 @@ pub fn current_platform() -> Platform {
         Platform::Linux
     } else if cfg!(target_vendor = "apple") {
         Platform::MacOs
+    } else if cfg!(windows) {
+        Platform::Windows
     } else {
         Platform::Other
     }
@@ -306,6 +327,31 @@ pub fn gather(
             None => format!("telemetry unset ({})", p.organization),
         },
     ));
+    #[cfg(windows)]
+    let policy = if paths.policy == Path::new(super::windows_policy::FILE_PATH) {
+        let registry = super::windows_policy::read();
+        reads.push(record_for(
+            "registry_policy",
+            Path::new(super::windows_policy::LABEL),
+            None,
+            &registry,
+            |p| match p.telemetry {
+                Some(value) => format!("telemetry: {value} ({})", p.organization),
+                None => format!("telemetry unset ({})", p.organization),
+            },
+        ));
+        match (policy, registry) {
+            (file, Read::Absent) => file,
+            (Read::Absent, registry) => registry,
+            (Read::Unreadable(err), _) | (_, Read::Unreadable(err)) => Read::Unreadable(err),
+            _ => Read::Invalid {
+                reason: "policy file and registry policy both present".into(),
+                attempted_telemetry_off: false,
+            },
+        }
+    } else {
+        policy
+    };
     let macos_managed_prefs_present = if let Some(prefs) = &paths.macos_managed_prefs {
         if let Ok(meta) = fs::symlink_metadata(prefs) {
             reads.push(ReadRecord {
@@ -470,6 +516,10 @@ pub fn gather(
         detail: "excluded by design".into(),
     });
 
+    #[cfg(windows)]
+    let data_folder_exists =
+        super::windows_files::metadata(&paths.userdata()).is_some_and(|m| m.is_dir());
+    #[cfg(unix)]
     let data_folder_exists = fs::symlink_metadata(paths.userdata()).is_ok();
     let uwsm_detected = paths
         .uwsm_dir
@@ -550,10 +600,12 @@ fn record_for<T>(
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn is_os_config_path(path: &Path) -> bool {
     path.starts_with("/etc") || path.starts_with("/Library")
 }
 
+#[cfg(unix)]
 pub(crate) fn is_trusted_system_target(canon: &Path) -> bool {
     canon.starts_with("/etc")
         || canon.starts_with("/private/etc")
@@ -633,29 +685,9 @@ fn open_under_root_nofollow(
         }
         Ok((file, meta))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let mut cur = root.to_path_buf();
-        for &comp in components {
-            cur.push(comp);
-            if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(ReadError::Unreadable("symlink not followed".into()));
-            }
-        }
-        let file = OpenOptions::new().read(true).open(&cur).map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                ReadError::Absent
-            } else {
-                ReadError::Unreadable(io_kind_label(e.kind()))
-            }
-        })?;
-        let meta = file
-            .metadata()
-            .map_err(|e| ReadError::Unreadable(io_kind_label(e.kind())))?;
-        if !meta.is_file() {
-            return Err(ReadError::Unreadable("not a regular file".into()));
-        }
-        Ok((file, meta))
+        open_windows_regular(&components.iter().fold(root.to_owned(), |p, c| p.join(c)))
     }
 }
 
@@ -725,16 +757,11 @@ fn sig_under_root_nofollow(root: &Path, components: &[&str]) -> Option<(u64, u64
             (st.st_mtime as i128) * 1_000_000_000i128 + (st.st_mtime_nsec as i128);
         Some((st.st_dev as u64, st.st_ino as u64, mtime_ns, st.st_size.max(0) as u64))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let mut cur = root.to_path_buf();
-        for &comp in components {
-            cur.push(comp);
-            if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
-                return None;
-            }
-        }
-        file_sig(&cur, false)
+        let path = components.iter().fold(root.to_owned(), |p, c| p.join(c));
+        let meta = super::windows_files::metadata(&path)?;
+        sig_from_meta(&meta)
     }
 }
 
@@ -749,16 +776,11 @@ fn stamp_under_root_nofollow(root: &Path, components: &[&str]) -> Option<Stamp> 
             len: st.st_size.max(0) as u64,
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let mut cur = root.to_path_buf();
-        for &comp in components {
-            cur.push(comp);
-            if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
-                return None;
-            }
-        }
-        fs::symlink_metadata(&cur).ok().map(|m| stamp_from_meta(&m))
+        let path = components.iter().fold(root.to_owned(), |p, c| p.join(c));
+        let meta = super::windows_files::metadata(&path)?;
+        Some(stamp_from_meta(&meta))
     }
 }
 
@@ -812,23 +834,35 @@ fn open_system_regular(path: &Path) -> Result<(File, fs::Metadata), ReadError> {
         }
         Ok((file, meta))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let file = OpenOptions::new().read(true).open(path).map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                ReadError::Absent
-            } else {
-                ReadError::Unreadable(io_kind_label(e.kind()))
-            }
-        })?;
-        let meta = file
-            .metadata()
-            .map_err(|e| ReadError::Unreadable(io_kind_label(e.kind())))?;
-        if !meta.is_file() {
-            return Err(ReadError::Unreadable("not a regular file".into()));
-        }
-        Ok((file, meta))
+        open_windows_regular(path)
     }
+}
+
+#[cfg(windows)]
+fn open_windows_regular(path: &Path) -> Result<(File, fs::Metadata), ReadError> {
+    let opened = if path == Path::new(super::windows_policy::FILE_PATH)
+        || path == super::windows_files::hosts_path()
+    {
+        super::windows_files::system_file(path)
+    } else {
+        super::windows_files::open_chain(path, true, false).map(|mut chain| chain.pop().unwrap())
+    };
+    let file = opened.map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            ReadError::Absent
+        } else {
+            ReadError::Unreadable(io_kind_label(e.kind()))
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ReadError::Unreadable(io_kind_label(e.kind())))?;
+    if !meta.is_file() {
+        return Err(ReadError::Unreadable("not a regular file".into()));
+    }
+    Ok((file, meta))
 }
 
 fn read_bounded_from_file(file: File, meta: fs::Metadata, cap: u64) -> Result<(String, Stamp), ReadError> {
@@ -937,12 +971,16 @@ pub(crate) fn read_policy(path: &Path) -> Read<Policy> {
             };
         }
     };
-    let attempted_off = serde_json::from_str::<serde_json::Value>(&raw)
+    parse_policy(&raw, stamp)
+}
+
+pub(super) fn parse_policy(raw: &str, stamp: Stamp) -> Read<Policy> {
+    let attempted_off = serde_json::from_str::<serde_json::Value>(raw)
         .ok()
         .and_then(|v| v.get("limits")?.get("telemetry")?.as_bool())
         == Some(false);
 
-    match serde_json::from_str::<RawPolicy>(&raw) {
+    match serde_json::from_str::<RawPolicy>(raw) {
         Ok(parsed) => {
             if parsed.schema_version != 1 {
                 return Read::Invalid {

@@ -2254,11 +2254,14 @@ fn draw_selected_detail(
         y += 1;
         let policy_path = match report.inputs.platform {
             crate::telemetry::Platform::MacOs => "/Library/Application Support/T3Code/policy.json",
+            crate::telemetry::Platform::Windows => r"C:\Program Files\T3Code\policy.json",
             _ => "/etc/t3code/policy.json",
         };
-        let app_env_desc = format!(
+        let app_env_desc = if report.inputs.platform == crate::telemetry::Platform::Windows {
+            format!("Loupe checks its own process environment. Use managed policy ({policy_path} or Group Policy) to apply the setting across launch methods.")
+        } else { format!(
             "Loupe never reads /proc/<pid>/environ because provider API keys live there. Write managed policy ({policy_path}) below to lock telemetry off across every launch path and let Loupe verify it."
-        );
+        ) };
         let extra = match nc.id {
             "activity_sharing" => "Publish agent activity is stored inside T3's secret store (userdata/secrets/), which Loupe deliberately never opens. Check Settings › Sharing & access or run `t3 connect status`.",
             "app_environment" => app_env_desc.as_str(),
@@ -2383,8 +2386,18 @@ fn draw_visual_pipeline(
     y
 }
 
-fn snippet_label_and_badge(snip: &Snippet) -> (&'static str, &'static str) {
+fn snippet_label_and_badge(
+    snip: &Snippet,
+    platform: crate::telemetry::Platform,
+) -> (&'static str, &'static str) {
     match snip.for_kind {
+        "managed_policy" if platform == crate::telemetry::Platform::Windows => {
+            ("Managed policy", "ADMINISTRATOR")
+        }
+        "service" if platform == crate::telemetry::Platform::Windows => {
+            ("Service environment file", "SERVICE")
+        }
+        "shell_windows" => ("PowerShell environment", "SESSION"),
         "managed_policy" => ("Managed policy (policy.json)", "RECOMMENDED · VERIFIED · SUDO"),
         "desktop_omarchy" => ("Omarchy Hyprland env", "NO SUDO · LIKELY OFF"),
         "desktop_uwsm" => ("uwsm session env", "NO SUDO · LIKELY OFF"),
@@ -2401,6 +2414,9 @@ fn snippet_label_and_badge(snip: &Snippet) -> (&'static str, &'static str) {
 fn snippet_summary(snip: &Snippet, platform: crate::telemetry::Platform) -> &'static str {
     match snip.for_kind {
         "managed_policy" => match platform {
+            crate::telemetry::Platform::Windows => {
+                "Have an administrator configure T3 managed policy and restart T3 Code."
+            }
             crate::telemetry::Platform::MacOs => {
                 "Recommended: create /Library/Application Support/T3Code/policy.json and restart T3. Locks telemetry off across desktop, CLI, and services, and T3 confirms it on startup."
             }
@@ -2505,7 +2521,7 @@ fn draw_action_panel(
     y += 1;
 
     for (idx, snip) in report.fix.iter().take(2).enumerate() {
-        let (title_text, badge_text) = snippet_label_and_badge(snip);
+        let (title_text, badge_text) = snippet_label_and_badge(snip, report.inputs.platform);
         let numbered_title = format!("{}. {title_text}", idx + 1);
         let desc_text = snippet_summary(snip, report.inputs.platform);
         let desc_lines = wrap_lines(desc_text, (w - 4).max(16) as usize);
