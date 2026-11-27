@@ -108,10 +108,10 @@ Windows 10 or 11, x86-64 or ARM. The Windows build does everything the Linux
 build does except the Omarchy bar widget. Its tests run on GitHub's Windows
 runners, but nobody has used it on a Windows desktop yet, so it's a preview:
 the `--window` launcher, the Start-menu shortcut and handing off to an
-installed T3 Code are the parts most likely to need fixes. The release builds use the MSVC target. They
-need the Universal CRT (part of Windows 10 and later) and may need the Microsoft
-Visual C++ Redistributable when `VCRUNTIME140.dll` is not already installed.
-TODO(windows-verify): measure the exact DLL imports of the MSVC artifacts on real Windows.
+installed T3 Code are the parts most likely to need fixes.
+
+The release builds have the C runtime linked in, so they need nothing installed
+beyond Windows itself.
 
 ```powershell
 $v = '1.8.0'

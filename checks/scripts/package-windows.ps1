@@ -106,16 +106,14 @@ if (-not [string]::IsNullOrWhiteSpace((& git status --porcelain --untracked-file
     $dirty = 'dirty'
 }
 $rustc = (& rustc -vV | Out-String).Trim()
-# Rust's MSVC targets link the C runtime dynamically by default. Microsoft documents UCRT as
-# an operating-system component in Windows 10 and later; VCRUNTIME140 is supplied by the
-# Microsoft Visual C++ Redistributable. Source: https://learn.microsoft.com/en-us/cpp/windows/universal-crt-deployment
+# .cargo/config.toml links the C runtime statically for MSVC targets (crt-static), so neither
+# VCRUNTIME140.dll nor the UCRT's api-ms-win-crt-* DLLs are imported.
 $buildInfo = @"
 Commit: $commit
 Working tree: $dirty
 $rustc
 Target: $Target
-Runtime: Rust MSVC default dynamic CRT. Requires Windows 10 or later for the Universal CRT (UCRT), plus the Microsoft Visual C++ Redistributable when VCRUNTIME140.dll is not already installed.
-TODO(windows-verify): inspect the exact PE import table of a real MSVC artifact on Windows and replace this broad requirement with the measured DLL list.
+Runtime: C runtime linked statically. Needs Windows 10 or later and nothing else installed.
 "@
 [System.IO.File]::WriteAllText((Join-Path (Join-Path $out $folder) 'BUILD-INFO'), $buildInfo)
 

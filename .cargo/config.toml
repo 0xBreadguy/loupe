@@ -7,3 +7,10 @@
 # only under WALSTAT, so FILESTAT alone no longer compiles. WALSTAT adds that one
 # diagnostic SQL function, which nothing here calls.
 LIBSQLITE3_FLAGS = "-DSQLITE_ENABLE_OFFSET_SQL_FUNC -DSQLITE_ENABLE_FILESTAT -DSQLITE_ENABLE_WALSTAT -DSQLITE_DEFAULT_MEMSTATUS=0 -USQLITE_ENABLE_MEMORY_MANAGEMENT"
+
+# Windows (MSVC): link the C runtime statically, so the program needs nothing beyond Windows'
+# own DLLs, as the Linux archives need nothing beyond glibc. With the default dynamic CRT the
+# release imports VCRUNTIME140.dll, which a PC without the Visual C++ Redistributable lacks
+# (measured on the 2026-11-27 trial build). https://doc.rust-lang.org/reference/linkage.html#static-and-dynamic-c-runtimes
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
