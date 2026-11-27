@@ -548,7 +548,38 @@ pub fn terminal_size() -> (Option<usize>, Option<usize>) {
 /// Microsoft asks for `ShellExecuteEx`, and with `SEE_MASK_FLAG_NO_UI` so a missing handler is an
 /// error here rather than a dialog. The caller waits at most two seconds: a handler still starting
 /// then is left to start, as Linux leaves `xdg-open` running. No handler is the error.
+/// Whether the link's scheme has a registered URL handler: a `HKEY_CLASSES_ROOT\<scheme>` key
+/// with a `URL Protocol` value, the registration Windows' shell looks for ("Registering an
+/// Application to a URI Scheme", Microsoft's documentation). Read-only.
+pub(crate) fn url_handler_registered(url: &str) -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY, HKEY_CLASSES_ROOT, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
+    let Some((scheme, _)) = url.split_once(':') else { return false };
+    if scheme.is_empty() || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) {
+        return false;
+    }
+    let name = wide(OsStr::new(scheme));
+    let value: Vec<u16> = "URL Protocol\0".encode_utf16().collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: the strings are NUL-terminated and outlive the calls; the key is closed below.
+    unsafe {
+        if RegOpenKeyExW(HKEY_CLASSES_ROOT, name.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != 0 {
+            return false;
+        }
+        let found = RegQueryValueExW(key, value.as_ptr(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) == 0;
+        RegCloseKey(key);
+        found
+    }
+}
+
+/// `ERROR_NO_ASSOCIATION`: no program is registered for the link.
+pub(crate) const ERROR_NO_ASSOCIATION: u32 = 1155;
+
 pub fn open_url(url: &str) -> io::Result<()> {
+    // With no handler the shell would open its "pick an app" dialog and report success; Linux's
+    // xdg-open fails instead, and the dashboard shows that as a note. Fail the same way.
+    if !url_handler_registered(url) {
+        return Err(io::Error::from_raw_os_error(ERROR_NO_ASSOCIATION as i32));
+    }
     use windows_sys::Win32::{
         System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
         UI::{

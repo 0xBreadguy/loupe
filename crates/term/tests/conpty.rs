@@ -760,7 +760,8 @@ fn demo_views() {
     });
     pty.send(b"\x1b[F");
     pty.view("Tools at the end", |r| {
-        contains(r, "above") && !contains(r, "more")
+        // The scroll marks, not the words: the Tools list itself has a "21 more" row.
+        contains(r, "▲") && contains(r, "above") && !contains(r, "▼")
     });
     mouse(&pty, 64, 19, 11, 'M');
     pty.view("Tools wheel scroll", |r| {

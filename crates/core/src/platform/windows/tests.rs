@@ -242,7 +242,8 @@ fn a_pipe_has_no_terminal_size() {
 #[test]
 fn a_link_nobody_handles_is_an_error() {
     let error = open_url("loupe-test-unregistered-scheme://nothing").unwrap_err();
-    assert!(error.raw_os_error().is_some(), "{error:?}");
+    assert_eq!(error.raw_os_error(), Some(ERROR_NO_ASSOCIATION as i32), "{error:?}");
+    assert!(!url_handler_registered("no scheme here"));
 }
 
 #[test]
@@ -375,8 +376,13 @@ fn the_focus_watcher_follows_t3_windows() {
     let (tx, rx) = mpsc::channel();
     let mut watcher = FocusWatcher::start_with(tx, mine, false).expect("the hooks install");
     let one = create("p / One");
-    // SAFETY: windows created on this thread.
-    unsafe { ShowWindow(one, SW_SHOW) };
+    // SAFETY: windows created on this thread. A process's first ShowWindow uses the show state
+    // its launcher passed (STARTUPINFO) instead of the argument, and a CI runner starts tests
+    // hidden; the second call shows the window (ShowWindow, Microsoft's documentation).
+    unsafe {
+        ShowWindow(one, SW_SHOW);
+        ShowWindow(one, SW_SHOW);
+    }
     assert_eq!(next(&rx).as_deref(), Some("p / One"));
     // SAFETY: as above.
     unsafe { SetWindowTextW(one, w("p / One, renamed").as_ptr()) };
