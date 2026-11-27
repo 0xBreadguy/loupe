@@ -22,3 +22,6 @@ export WINEDLLOVERRIDES="winex11.drv,winewayland.drv,winemac.drv=d"
 export WINEPATH="$(echo $W/llvm-mingw-*/x86_64-w64-mingw32/bin)"
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUNNER="env -u DISPLAY -u WAYLAND_DISPLAY $WINE"
 unset DISPLAY WAYLAND_DISPLAY
+# Link the C runtime and libunwind statically, so the program and test binaries (and the
+# programs tests spawn) run under wine without libunwind.dll on any search path.
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS="-C target-feature=+crt-static"
