@@ -204,9 +204,21 @@ fn replacement_and_environment_change() {
     let mut reader = Reader::open(&db.path).unwrap().with_self_check(true);
     prev = None;
     poll(&mut reader, &db, NOW, &mut prev);
-    std::fs::rename(&replacement.path, &db.path).unwrap();
-    assert_eq!(poll(&mut reader, &db, NOW, &mut prev).served, Served::Full);
-    assert_eq!(prev.unwrap().agents[0].id, "b");
+    #[cfg(unix)]
+    {
+        std::fs::rename(&replacement.path, &db.path).unwrap();
+        assert_eq!(poll(&mut reader, &db, NOW, &mut prev).served, Served::Full);
+        assert_eq!(prev.unwrap().agents[0].id, "b");
+    }
+    // Windows refuses the rename while the reader has the file open: SQLite opens it without
+    // FILE_SHARE_DELETE. The reader goes on reading the same file.
+    #[cfg(windows)]
+    {
+        let refused = std::fs::rename(&replacement.path, &db.path).unwrap_err();
+        assert!(matches!(refused.raw_os_error(), Some(5 | 32)), "{refused:?}");
+        assert_eq!(poll(&mut reader, &db, NOW, &mut prev).served, Served::Skipped);
+        assert_eq!(prev.unwrap().agents[0].id, "a");
+    }
 }
 #[test]
 fn forward_window_and_backwards_clock() {

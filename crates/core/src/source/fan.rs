@@ -29,10 +29,11 @@
 //! renames another file over the path, or copies one over it and deletes the `-shm` (T3's
 //! update rollback), is not a commit and the proof does not see it: a connection opened
 //! before it and one opened after would read different files, each unchanged. So the
-//! device and inode of the database, its `-wal` and its `-shm` are read before the first
-//! connection opens and again after the last pin, and must be equal; every connection
-//! must still have the file that is at the path (`SQLITE_FCNTL_HAS_MOVED`) after it
-//! pinned; and the database file's size and its modification and change times, read
+//! device and inode (on Windows, volume serial number and file id) of the database, its
+//! `-wal` and its `-shm` are read before the first connection opens and again after the
+//! last pin, and must be equal; every connection must still have the file that is at the
+//! path (`fanout::handle_matches`) after it pinned; and the database file's size and its
+//! modification and change times, read
 //! before each attempt's pins and after them, must be equal (a checkpoint in between pins
 //! again). A read whose own connection creates the `-wal` and `-shm` (a database nobody
 //! has open) is therefore left to the single connection; the next read finds them.
@@ -92,11 +93,16 @@ fn thread_count(value: Option<&str>, available: usize) -> usize {
 }
 
 /// Which files are at the database's path: the database, its log and its WAL index.
+/// A file's identity: device and inode on Unix, volume serial number and file id on Windows.
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(windows)]
+type FileId = (u64, u128);
 #[derive(Debug, PartialEq)]
 struct Files {
-    main: (u64, u64),
-    wal: Option<(u64, u64)>,
-    shm: Option<(u64, u64)>,
+    main: FileId,
+    wal: Option<FileId>,
+    shm: Option<FileId>,
 }
 /// The database file's size and its modification and change times.
 #[derive(Debug, PartialEq)]
@@ -127,9 +133,29 @@ fn files(path: &Path) -> Option<(Files, Written)> {
         },
     ))
 }
-#[cfg(not(unix))]
-fn files(_path: &Path) -> Option<(Files, Written)> {
-    None
+/// Windows: the volume serial number and file id name a file as device and inode do on Unix,
+/// and the last write and change times stand for `mtime` and `ctime`.
+#[cfg(windows)]
+fn files(path: &Path) -> Option<(Files, Written)> {
+    let key = |stamp: crate::platform::FileStamp| (stamp.key.volume, stamp.key.file);
+    let beside = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        crate::platform::file_stamp(Path::new(&name)).ok()
+    };
+    let main = crate::platform::file_stamp(path).ok().filter(|stamp| !stamp.directory)?;
+    Some((
+        Files {
+            main: key(main),
+            wal: beside("-wal").map(key),
+            shm: beside("-shm").map(key),
+        },
+        Written {
+            size: main.size,
+            modified: (main.modified, 0),
+            changed: (main.changed, 0),
+        },
+    ))
 }
 
 /// What one call did, for tests and the debug line.
@@ -645,7 +671,7 @@ pub(super) fn read(
 ) -> Option<Snapshot> {
     let pinning = timing::phase("fan_pin");
     // SQLite resolves the path the same way and names the log and the index after it.
-    let at = std::fs::canonicalize(path).ok()?;
+    let at = crate::platform::sqlite_path(path).ok()?;
     let at = at.as_path();
     let (first_files, mut written) = files(at)?;
     let db = connect(path, at, false)?;
@@ -973,6 +999,8 @@ mod tests {
     }
     fn lab(name: &str, wal: bool) -> Lab {
         let dir = path(name).with_extension("dir");
+        // Left by an earlier process with the same id (ids are reused, under wine quickly).
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         let file = dir.join("synthetic.sqlite");
         let writer = Connection::open(&file).unwrap();
@@ -1805,7 +1833,7 @@ mod tests {
             .unwrap()
         };
         // BEGIN alone: a commit after it is still seen.
-        let at = std::fs::canonicalize(&lab.file).unwrap();
+        let at = crate::platform::sqlite_path(&lab.file).unwrap();
         let db = connect(&lab.file, &at, false).unwrap();
         let before = threads(&db);
         db.execute_batch("BEGIN").unwrap();
@@ -1837,21 +1865,39 @@ mod tests {
             let copy = renamed.dir.join("copy.sqlite");
             std::fs::copy(&renamed.file, &copy).unwrap();
             commit(&Connection::open(&copy).unwrap(), 0);
+            #[cfg(unix)]
             std::fs::rename(&copy, &renamed.file).unwrap();
+            // Windows refuses: SQLite opens the database without FILE_SHARE_DELETE, so nothing
+            // can take the path from a file a connection has open (access denied, or a sharing
+            // violation).
+            #[cfg(windows)]
+            {
+                let refused = std::fs::rename(&copy, &renamed.file).unwrap_err();
+                assert!(matches!(refused.raw_os_error(), Some(5 | 32)), "{refused:?}");
+            }
         };
         let mut trace = Trace {
             after_open: Some(&replace),
             ..Trace::default()
         };
-        assert!(read(&renamed.file, now(), 4, &mut trace).is_none());
-        assert!(
-            trace.moved || trace.attempts == 1,
-            "the calling connection's file moved, or a worker's pin saw it"
-        );
-        assert!(!trace.proved);
-        let found = snapshot(&renamed.file, now()).unwrap();
-        assert!(found.agents.iter().any(|a| a.id == "late0"));
-        same(&found, &single(&renamed.file));
+        #[cfg(windows)]
+        {
+            let found = read(&renamed.file, now(), 4, &mut trace).expect("nothing moved");
+            assert!(trace.proved && !trace.moved);
+            same(&found, &single(&renamed.file));
+        }
+        #[cfg(unix)]
+        {
+            assert!(read(&renamed.file, now(), 4, &mut trace).is_none());
+            assert!(
+                trace.moved || trace.attempts == 1,
+                "the calling connection's file moved, or a worker's pin saw it"
+            );
+            assert!(!trace.proved);
+            let found = snapshot(&renamed.file, now()).unwrap();
+            assert!(found.agents.iter().any(|a| a.id == "late0"));
+            same(&found, &single(&renamed.file));
+        }
 
         // T3's update rollback: an older copy written over the files in place, the WAL
         // index deleted. Same inode, so only the file's times and the index's identity tell.
@@ -1865,17 +1911,34 @@ mod tests {
         std::fs::copy(&restored.file, kept.join("db")).unwrap();
         commit(&restored.writer, 0);
         assert!(read(&restored.file, now(), 4, &mut Trace::default()).is_some());
+        // Windows may refuse some of these while the connections have the files open (the
+        // `-shm` cannot be deleted: SQLite opens it without FILE_SHARE_DELETE); whatever it
+        // allows, the read is either left to the single connection or equal to it.
+        let all_done = std::cell::Cell::new(true);
         let restore = || {
-            std::fs::copy(kept.join("db"), &restored.file).unwrap();
-            std::fs::write(format!("{}-wal", restored.file.display()), b"").unwrap();
-            std::fs::remove_file(format!("{}-shm", restored.file.display())).unwrap();
+            let done = [
+                std::fs::copy(kept.join("db"), &restored.file).map(|_| ()),
+                std::fs::write(format!("{}-wal", restored.file.display()), b""),
+                std::fs::remove_file(format!("{}-shm", restored.file.display())),
+            ];
+            #[cfg(unix)]
+            for step in done {
+                step.unwrap();
+            }
+            #[cfg(windows)]
+            all_done.set(done.iter().all(Result::is_ok));
         };
         let mut trace = Trace {
             after_open: Some(&restore),
             ..Trace::default()
         };
-        assert!(read(&restored.file, now(), 4, &mut trace).is_none());
-        assert!(!trace.failed && !trace.proved);
+        let found = read(&restored.file, now(), 4, &mut trace);
+        if all_done.get() {
+            assert!(found.is_none());
+            assert!(!trace.failed && !trace.proved);
+        } else if let Some(found) = found {
+            same(&found, &single(&restored.file));
+        }
     }
 
     #[test]
@@ -1939,12 +2002,18 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn a_read_only_index_is_left_to_the_single_read() {
         // A kept copy: the database, an empty log and the WAL index, all read-only. SQLite
         // reports a change on every read transaction there, so the version never holds still
         // and nothing else is taken as proof.
-        use std::os::unix::fs::PermissionsExt;
+        let read_only = |to: &Path| {
+            let mut permissions = std::fs::metadata(to).unwrap().permissions();
+            #[cfg(unix)]
+            std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o444);
+            #[cfg(windows)]
+            permissions.set_readonly(true);
+            std::fs::set_permissions(to, permissions).unwrap();
+        };
         let lab = lab("frozen", true);
         commit(&lab.writer, 0);
         lab.writer
@@ -1955,7 +2024,7 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let to = dir.join(format!("synthetic.sqlite{suffix}"));
             std::fs::copy(format!("{}{suffix}", lab.file.display()), &to).unwrap();
-            std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o444)).unwrap();
+            read_only(&to);
         }
         let file = dir.join("synthetic.sqlite");
         // Root ignores the mode, and then the index is not read-only.
@@ -1967,7 +2036,7 @@ mod tests {
             return;
         }
         let expected = single(&file);
-        let at = std::fs::canonicalize(&file).unwrap();
+        let at = crate::platform::sqlite_path(&file).unwrap();
         let probe = connect(&file, &at, false).unwrap();
         assert_ne!(data_version(&probe), data_version(&probe));
         for threads in [2, 4] {

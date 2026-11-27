@@ -19,6 +19,9 @@ impl Db {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        // A folder of this name is left by an earlier process with the same id (Windows, and
+        // wine more so, reuse ids quickly): no live process owns it.
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("synthetic.sqlite");
         let db = Connection::open(&path).unwrap();

@@ -326,20 +326,47 @@ mod tests {
 }
 
 /// Whether `db`'s main file is still the file at `path`: the connection was opened on that
-/// path and SQLite's `SQLITE_FCNTL_HAS_MOVED` reports it was not unlinked or replaced since.
-/// A VFS that does not answer fails closed (`false`). Shared by the fan-out and the Insights
-/// cache; it uses no operating-system call of its own, so every platform builds it.
+/// path (`path` is [`crate::platform::sqlite_path`]'s name for it) and its open file is the
+/// file now at the path. A VFS that does not answer fails closed (`false`). Shared by the
+/// fan-out and the Insights cache.
+///
+/// Unix: SQLite's `SQLITE_FCNTL_HAS_MOVED` reports the file was not unlinked or replaced since.
+/// Windows: SQLite's Windows VFS does not implement that control (`winFileControl` in
+/// `os_win.c` has no case for it, so it answers `SQLITE_NOTFOUND`). It opens the database with
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE` and no `FILE_SHARE_DELETE`, so while the connection is
+/// open nobody can delete or rename the file over; the proof is still made directly:
+/// `SQLITE_FCNTL_WIN32_GET_HANDLE` gives the open file's handle, and its volume serial number
+/// and file id must equal those of the file at the path.
 pub(crate) fn handle_matches(db: &Connection, path: &std::path::Path) -> bool {
     use rusqlite::ffi;
-    use std::ffi::{c_int, c_void};
+    use std::ffi::c_void;
     if db.path().is_none_or(|name| std::path::Path::new(name) != path) {
         return false;
     }
-    let mut moved: c_int = 1;
-    // SAFETY: The live Connection owns this handle for the call's duration. HAS_MOVED
-    // writes only the provided int. Unsupported VFSes fail closed.
-    let result = unsafe {
-        ffi::sqlite3_file_control(db.handle(), c"main".as_ptr(), ffi::SQLITE_FCNTL_HAS_MOVED, (&mut moved as *mut c_int).cast::<c_void>())
-    };
-    result == ffi::SQLITE_OK && moved == 0
+    #[cfg(not(windows))]
+    {
+        let mut moved: std::ffi::c_int = 1;
+        // SAFETY: The live Connection owns this handle for the call's duration. HAS_MOVED
+        // writes only the provided int. Unsupported VFSes fail closed.
+        let result = unsafe {
+            ffi::sqlite3_file_control(db.handle(), c"main".as_ptr(), ffi::SQLITE_FCNTL_HAS_MOVED, (&mut moved as *mut std::ffi::c_int).cast::<c_void>())
+        };
+        result == ffi::SQLITE_OK && moved == 0
+    }
+    #[cfg(windows)]
+    {
+        let mut handle: *mut c_void = std::ptr::null_mut();
+        // SAFETY: The live Connection owns this handle for the call's duration. WIN32_GET_HANDLE
+        // writes only the provided pointer-sized value (os_win.c: `*phFile = pFile->h`).
+        let result = unsafe {
+            ffi::sqlite3_file_control(db.handle(), c"main".as_ptr(), ffi::SQLITE_FCNTL_WIN32_GET_HANDLE, (&mut handle as *mut *mut c_void).cast::<c_void>())
+        };
+        if result != ffi::SQLITE_OK || handle.is_null() || handle as isize == -1 {
+            return false;
+        }
+        // SAFETY: the connection keeps its main file open while it is alive, and it is borrowed
+        // for this call.
+        let open = unsafe { crate::platform::handle_key(handle) };
+        matches!((open, crate::platform::file_stamp(path)), (Ok(open), Ok(now)) if open == now.key)
+    }
 }
