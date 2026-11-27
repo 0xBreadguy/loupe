@@ -56,8 +56,18 @@ CARGO_TARGET_DIR="$targets/windows" cargo build --release --locked --target "$ta
 cd "$scratch"
 mkdir empty-t3 home
 export T3CODE_HOME="$scratch/empty-t3"
-timeout -k 2s 60s node "$root/checks/scripts/scale-db.ts" --tier s --db scale.sqlite > seed.log
-timeout -k 2s 30s python3 "$root/checks/windows/parity-fixtures.py"
+prepare() {
+  local label=$1 status=0
+  shift
+  timeout -k 2s 120s "$@" || status=$?
+  if ((status != 0)); then
+    printf 'FAIL: %s (exit %s)\n' "$label" "$status" >&2
+    cat seed.log >&2
+    exit "$status"
+  fi
+}
+prepare 'Generate the scale fixture' node "$root/checks/scripts/scale-db.ts" --tier s --db scale.sqlite >seed.log
+prepare 'Populate the schema fixtures' python3 "$root/checks/windows/parity-fixtures.py"
 printf 'This is not a SQLite database.\n' > corrupt.sqlite
 mkdir directory.sqlite
 now=1794484800000 # Same epoch as scale-db.ts and cli-parity.ts.
