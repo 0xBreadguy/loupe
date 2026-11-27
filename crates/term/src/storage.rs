@@ -7,7 +7,7 @@
 //! The last completed measurement stays in the session until it is stale, rejected, or replaced.
 
 use std::collections::BTreeMap;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -93,7 +93,7 @@ impl StorageSource {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn live_source(_database: &Path) -> StorageSource {
     StorageSource::Unavailable
 }
@@ -108,13 +108,33 @@ fn live_source(database: &Path) -> StorageSource {
             .each_ref()
             .map(|v| v.as_deref()),
     );
-    linux_source(
+    disk_source(
         database,
         var_os("T3CODE_HOME").as_deref(),
         loupe_core::platform::home_dir().as_deref(),
         cwd.as_deref(),
         temp,
         crate::platform::user_id(),
+    )
+}
+
+#[cfg(windows)]
+fn live_source(database: &Path) -> StorageSource {
+    use std::env::{current_dir, var_os};
+    let cwd = current_dir().ok();
+    let temp = windows_temp_dir(
+        ["TEMP", "TMP", "SystemRoot", "windir"]
+            .map(var_os)
+            .each_ref()
+            .map(|v| v.as_deref()),
+    );
+    disk_source(
+        database,
+        var_os("T3CODE_HOME").as_deref(),
+        loupe_core::platform::home_dir().as_deref(),
+        cwd.as_deref(),
+        temp,
+        0,
     )
 }
 
@@ -128,8 +148,30 @@ fn unix_temp_dir(variables: [Option<&OsStr>; 3]) -> PathBuf {
         .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
 }
 
-#[cfg(target_os = "linux")]
-fn linux_source(
+#[cfg(windows)]
+fn windows_temp_dir(variables: [Option<&OsStr>; 4]) -> PathBuf {
+    // Node's lib/os.js `tmpdir()` on Windows checks TEMP, TMP, then
+    // `${SystemRoot}\temp`, `${windir}\temp`, stripping trailing slashes
+    // except on a drive root (e.g. `C:\`).
+    let [temp, tmp, system_root, windir] = variables;
+    let raw = [temp, tmp]
+        .into_iter()
+        .flatten()
+        .find(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            [system_root, windir]
+                .into_iter()
+                .flatten()
+                .find(|v| !v.is_empty())
+                .map(|root| PathBuf::from(root).join("temp"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    raw.components().collect()
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn disk_source(
     database: &Path,
     t3code_home: Option<&OsStr>,
     home: Option<&OsStr>,
