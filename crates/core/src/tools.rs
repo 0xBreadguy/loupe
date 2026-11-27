@@ -310,12 +310,10 @@ fn cache_enabled(enabled: Option<&str>, disabled: Option<&str>) -> bool {
     enabled == Some("1") && disabled != Some("1")
 }
 
-#[cfg(unix)]
 // This is the only set of tool names an entry may hold. Match byte for byte
 // and only with no server. It stays empty until the store's owner agrees to it.
 const KNOWN_TOOLS: &[&str] = &[];
 
-#[cfg(unix)]
 mod run_entry {
     use super::{Call, Kind, kind_of, program, skim};
 
@@ -797,12 +795,9 @@ pub fn load(path: &Path, period: &Period, local: Local) -> Result<Tools, SourceE
 fn load_file(path: &Path, period: &Period, enabled: bool, store: Option<&Path>, measure: bool) -> Result<(Facts, Option<CacheStats>), SourceError> {
     let db = recap::open(path)?;
     let workers = fanout::configured_workers();
-    #[cfg(unix)]
     if enabled {
         return read_cached(&db, path, period, configured_skim(), CacheOptions { store, workers, measure });
     }
-    #[cfg(not(unix))]
-    let _ = (enabled, store, measure);
     let facts = if workers == 1 {
         read_from(&db, path, period)?
     } else {
@@ -819,7 +814,6 @@ struct CacheStats {
     hits: usize,
     written: usize,
     rows: LiveRows,
-    #[cfg(unix)]
     reread: usize,
 }
 
@@ -832,7 +826,6 @@ struct LiveRows {
     ordinal_time: Duration,
 }
 
-#[cfg(unix)]
 impl LiveRows {
     fn add(&mut self, more: Self) {
         self.by_ordinal += more.by_ordinal;
@@ -855,7 +848,6 @@ fn cache_read_diagnostic(rows: LiveRows) -> String {
         rows.by_ordinal, rows.outside, rows.children, rows.other, rows.ordinal_time.as_secs_f64() * 1000.)
 }
 
-#[cfg(unix)]
 fn probe_cache<'db>(db: &'db Connection, path: &Path, store: Option<&Path>) -> Option<crate::cache::Snapshot<'db>> {
     use crate::cache::Snapshot;
     match store {
@@ -864,7 +856,6 @@ fn probe_cache<'db>(db: &'db Connection, path: &Path, store: Option<&Path>) -> O
     }
 }
 
-#[cfg(unix)]
 #[derive(Clone, Copy)]
 struct CacheOptions<'a> {
     store: Option<&'a Path>,
@@ -872,12 +863,10 @@ struct CacheOptions<'a> {
     measure: bool,
 }
 
-#[cfg(unix)]
 fn read_cached(db: &Connection, path: &Path, period: &Period, skim: Option<skim::Mode>, options: CacheOptions<'_>) -> Result<(Facts, Option<CacheStats>), SourceError> {
     read_cached_before_workers(db, path, period, skim, options, || {})
 }
 
-#[cfg(unix)]
 fn read_cached_before_workers(db: &Connection, path: &Path, period: &Period, skim: Option<skim::Mode>,
                               options: CacheOptions<'_>, before_workers: impl FnOnce()) -> Result<(Facts, Option<CacheStats>), SourceError> {
     let fail = |e| source_error(path, e);
@@ -895,14 +884,12 @@ fn read_cached_before_workers(db: &Connection, path: &Path, period: &Period, ski
     Ok(result)
 }
 
-#[cfg(unix)]
 struct CacheScope {
     source: CallScope,
     finished: bool,
     entry: Option<Vec<u8>>,
 }
 
-#[cfg(unix)]
 struct ScopeRead {
     calls: Vec<Call>,
     entry: Option<Vec<u8>>,
@@ -910,7 +897,6 @@ struct ScopeRead {
     rows: LiveRows,
 }
 
-#[cfg(unix)]
 struct CachedReader<'a> {
     sql: &'a Queries,
     all_sql: String,
@@ -923,7 +909,6 @@ struct CachedReader<'a> {
     token: crate::cache::SourceToken,
 }
 
-#[cfg(unix)]
 impl CachedReader<'_> {
     fn read_on(&self, db: &Connection, scope: &CacheScope) -> rusqlite::Result<ScopeRead> {
         let source = &scope.source;
@@ -954,7 +939,6 @@ impl CachedReader<'_> {
     }
 }
 
-#[cfg(unix)]
 impl fanout::Reader for CachedReader<'_> {
     type Scope = CacheScope;
     type Output = (bool, rusqlite::Result<ScopeRead>);
@@ -979,7 +963,6 @@ impl fanout::Reader for CachedReader<'_> {
     }
 }
 
-#[cfg(unix)]
 fn read_with_cache(db: &Connection, path: &Path, period: &Period, skim: Option<skim::Mode>,
                    cache: &mut crate::cache::Cache<'_>, options: CacheOptions<'_>,
                    before_workers: impl FnOnce()) -> rusqlite::Result<(Facts, CacheStats)> {
@@ -1041,7 +1024,6 @@ fn read_with_cache(db: &Connection, path: &Path, period: &Period, skim: Option<s
     Ok((facts, stats))
 }
 
-#[cfg(unix)]
 fn named_call_sql(skim: Option<skim::Mode>) -> String {
     let scope = if skim.is_some() { "run_id=?1 AND ordinal=?4 AND type='dynamic_tool'" }
         else { "run_id=?1 AND ordinal=?2 AND type='dynamic_tool'" };
@@ -1049,19 +1031,16 @@ fn named_call_sql(skim: Option<skim::Mode>) -> String {
     call_sql(skim, scope, order, "")
 }
 
-#[cfg(unix)]
 fn decode_call(skim: Option<skim::Mode>, row: &SqlRow<'_>, scope: &CallScope, provider: &str,
                bounds: (f64, f64)) -> rusqlite::Result<Option<Call>> {
     if skim.is_some() { decode_skim(row, &scope.thread, scope.run.as_deref(), provider) }
     else { decode_sqlite(row, &scope.thread, scope.run.as_deref(), provider, bounds) }
 }
 
-#[cfg(unix)]
 fn within_period(start: f64, period: &Period) -> bool {
     start_in_bounds(start, (period.start(), period.until()))
 }
 
-#[cfg(unix)]
 fn read_cache_miss(db: &Connection, sql: &str, ordinal_column: usize, scope: &CallScope, period: &Period,
                    skim: Option<skim::Mode>, known: &[&str]) -> rusqlite::Result<(Vec<Call>, Option<Vec<u8>>, usize)> {
     let provider = provider_label(&scope.provider);
@@ -1094,7 +1073,6 @@ fn read_cache_miss(db: &Connection, sql: &str, ordinal_column: usize, scope: &Ca
     Ok((calls, entry, read))
 }
 
-#[cfg(unix)]
 fn read_cache_hit(db: &Connection, sql: &str, rows: Vec<(i64, run_entry::Row)>, scope: &CallScope, period: &Period,
                   skim: Option<skim::Mode>, known: &[&str], measure: bool) -> rusqlite::Result<(Vec<Call>, LiveRows)> {
     let provider = provider_label(&scope.provider);
@@ -1117,7 +1095,6 @@ fn read_cache_hit(db: &Connection, sql: &str, rows: Vec<(i64, run_entry::Row)>, 
     Ok((calls, live))
 }
 
-#[cfg(unix)]
 fn merge_cached_rows(rows: Vec<(i64, run_entry::Row)>, scope: &CallScope, period: &Period, provider: &str, known: &[&str],
                      mut read_named: impl FnMut(i64, u32) -> rusqlite::Result<Option<Call>>) -> rusqlite::Result<Vec<Call>> {
     let mut calls = Vec::new();
@@ -1716,7 +1693,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     mod cached {
         use super::*;
         use crate::cache::Cache;
@@ -3241,7 +3218,6 @@ mod tests {
                 register_call_functions(&db, mode).unwrap();
                 let sql = source_queries(&db, mode).unwrap();
                 let mut queries = vec![(sql.run_calls, "run_id=?"), (sql.child_calls, "thread_id=?")];
-                #[cfg(unix)]
                 queries.extend([
                     (call_sql(mode, "run_id=?1", " ORDER BY ordinal, rowid", ", ordinal"), "run_id=?"),
                     (named_call_sql(mode), "run_id=? AND ordinal=?"),

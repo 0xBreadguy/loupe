@@ -6,22 +6,27 @@
 //! Selective reuse additionally verifies item membership and SQLite page/overflow metadata.
 //! Facts that survive a WAL change depend only on the run's turn_items rows. Readers
 //! compute cross-run and request data from the live snapshot, including run/thread metadata.
+#[cfg(unix)]
+mod unix;
 mod wal;
+#[cfg(windows)]
+mod windows;
 mod witness;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, ffi, params};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
+use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
-#[cfg(target_os = "linux")]
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use wal::WalView;
+#[cfg(unix)]
+use unix as sys;
+#[cfg(windows)]
+use windows as sys;
+use sys::{FileId, Meta, coarse_time, create_file, metadata, private_file, read_file};
 
 const APPLICATION_ID: u32 = u32::from_be_bytes(*b"LPIC");
 const FORMAT: u32 = 2;
@@ -99,72 +104,25 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn metadata(path: &Path) -> Option<Option<Metadata>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => Some(Some(meta)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
-        Err(_) => None,
-    }
-}
-
-fn identity(meta: &Metadata) -> (u64, u64) {
-    (meta.dev(), meta.ino())
-}
-
-/// Fail closed on remote mounts, platforms without the coarse-clock check, and timestamps
-/// close enough to now that consecutive writes might get the same filesystem timestamp.
-#[cfg(target_os = "linux")]
-fn coarse_time(path: &Path) -> Option<(i64, i64)> {
-    use std::ffi::CString;
-    use std::mem::MaybeUninit;
-
-    let native = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut fs = MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: Both pointers are live, writable where required and correctly aligned.
-    if unsafe { libc::statfs(native.as_ptr(), fs.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    let kind = unsafe { fs.assume_init() }.f_type as u32;
-    const EXT: u32 = 0xEF53;
-    const BTRFS: u32 = 0x9123_683E;
-    const XFS: u32 = 0x5846_5342;
-    const TMPFS: u32 = 0x0102_1994;
-    if !matches!(kind, EXT | BTRFS | XFS | TMPFS) {
-        return None;
-    }
-    let mut now = MaybeUninit::<libc::timespec>::uninit();
-    // SAFETY: The kernel fills the timespec before returning success.
-    if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, now.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    let now = unsafe { now.assume_init() };
-    Some((now.tv_sec as i64, now.tv_nsec as i64))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn coarse_time(_path: &Path) -> Option<(i64, i64)> {
-    None
-}
-
 #[derive(Debug, Eq, Hash, PartialEq)]
 struct FileStamp {
-    id: (u64, u64),
+    id: FileId,
     size: u64,
     modified: (i64, i64),
     changed: (i64, i64),
 }
 
 impl FileStamp {
-    fn of(meta: Metadata, now: (i64, i64)) -> Option<Self> {
+    fn of(meta: Meta, now: (i64, i64)) -> Option<Self> {
         // A hard-linked database can have a different WAL depending on its name.
-        if !meta.is_file() || meta.nlink() != 1 {
+        if !meta.is_file() || meta.links() != 1 {
             return None;
         }
         let stamp = Self {
-            id: identity(&meta),
+            id: meta.id(),
             size: meta.len(),
-            modified: (meta.mtime(), meta.mtime_nsec()),
-            changed: (meta.ctime(), meta.ctime_nsec()),
+            modified: meta.modified(),
+            changed: meta.changed(),
         };
         (stamp.modified < now && stamp.changed < now).then_some(stamp)
     }
@@ -174,7 +132,7 @@ impl FileStamp {
 struct Generation {
     main: FileStamp,
     wal: Option<FileStamp>,
-    shm: Option<(u64, u64)>,
+    shm: Option<FileId>,
 }
 
 impl Generation {
@@ -186,7 +144,7 @@ impl Generation {
             None => None,
         };
         let shm = match metadata(&sidecar(path, "-shm"))? {
-            Some(meta) if meta.is_file() && meta.nlink() == 1 && meta.dev() == main.id.0 => Some(identity(&meta)),
+            Some(meta) if meta.is_file() && meta.links() == 1 && meta.id().0 == main.id.0 => Some(meta.id()),
             Some(_) => return None,
             None => None,
         };
@@ -206,6 +164,12 @@ impl Generation {
 struct PinnedGeneration {
     files: Generation,
     commit: Option<[u8; 48]>,
+    /// NTFS sets LastWriteTime and ChangeTime when a written handle is flushed or closed,
+    /// not at each write (File System Behavior Overview, 6.1). A rollback-journal commit by
+    /// a writer that keeps its handle open and does not sync can leave the main file's
+    /// stamp as it was, so without a published WAL commit the header's counter stands in.
+    #[cfg(windows)]
+    counter: Option<[u8; 8]>,
 }
 
 impl PinnedGeneration {
@@ -215,13 +179,23 @@ impl PinnedGeneration {
             Some(wal) if wal.size != 0 => Some(wal_header(db)?),
             _ => None,
         };
-        (Generation::capture(path)? == files).then_some(Self { files, commit })
+        #[cfg(windows)]
+        let counter = match commit {
+            None => Some(change_counter(db)?),
+            Some(_) => None,
+        };
+        (Generation::capture(path)? == files).then_some(Self {
+            files,
+            commit,
+            #[cfg(windows)]
+            counter,
+        })
     }
 }
 
 /// A writer can first write the WAL frames and later publish the commit to the WAL index.
 /// Include the published header to distinguish these states even if main/WAL stat is equal.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn wal_header(db: &Connection) -> Option<[u8; 48]> {
     use std::ptr::null_mut;
 
@@ -251,14 +225,12 @@ fn wal_header(db: &Connection) -> Option<[u8; 48]> {
         region
     };
     let mut raw = [0; 96];
-    let destination = libc::iovec { iov_base: raw.as_mut_ptr().cast(), iov_len: raw.len() };
-    let source = libc::iovec { iov_base: region, iov_len: raw.len() };
-    // SAFETY: The kernel copies mapped bytes into our private buffer. This is a fallible
+    // The kernel copies mapped bytes into our private buffer. This is a fallible
     // read across process/mmap synchronization; Rust never dereferences shared bytes.
     // Opening a second ordinary fd for the same inode and closing it could release SQLite's locks.
-    if unsafe { libc::process_vm_readv(libc::getpid(), &destination, 1, &source, 1, 0) } != raw.len() as isize {
-        return None;
-    }
+    // On Windows, ReadProcessMemory on this process does the copy, and SQLite's
+    // FILE_SHARE_DELETE-less handles keep the -shm from being truncated or replaced.
+    sys::copy_mapped(region.cast_const(), &mut raw)?;
     // Bundled SQLite sqlite3.c: WalIndexHdr, WALINDEX_PGSZ, walIndexTryHdr and
     // walChecksumBytes. Unknown layout/version, or either half written mid-update, misses.
     let (first, second) = raw.split_at(48);
@@ -275,12 +247,54 @@ fn wal_header(db: &Connection) -> Option<[u8; 48]> {
     (a == word(40) && b == word(44)).then(|| first.try_into().unwrap())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn wal_header(_db: &Connection) -> Option<[u8; 48]> {
     None
 }
 
+/// The main file's change counter and version-valid-for number (file format 1.3.8 and
+/// 1.3.19), read through SQLite's own handle under the caller's read transaction. SQLite
+/// increments the counter at every rollback-journal commit, and a writer cannot commit
+/// while this reader holds its SHARED lock.
+#[cfg(windows)]
+fn change_counter(db: &Connection) -> Option<[u8; 8]> {
+    use std::ptr::null_mut;
+
+    let mut file = null_mut::<ffi::sqlite3_file>();
+    let mut header = [0u8; 100];
+    // SAFETY: The connection owns the sqlite3_file, and FILE_POINTER fills the pointer.
+    // xRead fills our private buffer from the main file and reports short reads.
+    unsafe {
+        if ffi::sqlite3_txn_state(db.handle(), c"main".as_ptr()) != ffi::SQLITE_TXN_READ {
+            return None;
+        }
+        let result = ffi::sqlite3_file_control(
+            db.handle(), c"main".as_ptr(), ffi::SQLITE_FCNTL_FILE_POINTER,
+            (&mut file as *mut *mut ffi::sqlite3_file).cast(),
+        );
+        if result != ffi::SQLITE_OK || file.is_null() {
+            return None;
+        }
+        let read = (*file).pMethods.as_ref()?.xRead?;
+        if read(file, header.as_mut_ptr().cast(), header.len() as i32, 0) != ffi::SQLITE_OK {
+            return None;
+        }
+    }
+    if header[..16] != *b"SQLite format 3\0" {
+        return None;
+    }
+    let mut counter = [0; 8];
+    counter[..4].copy_from_slice(&header[24..28]);
+    counter[4..].copy_from_slice(&header[92..96]);
+    Some(counter)
+}
+
+#[cfg(not(windows))]
 pub(crate) use crate::fanout::handle_matches;
+// The cache's own Windows proof: it is handed canonical (`\\?\`) paths, which never equal the
+// name SQLite opened, so it compares file ids at both. The fan-out compares SQLite's name.
+#[cfg(windows)]
+pub(crate) use windows::handle_matches;
 
 fn data_version(db: &Connection) -> Option<i64> {
     db.query_row("PRAGMA main.data_version", [], |row| row.get(0)).ok()
@@ -372,34 +386,16 @@ impl<'db> Snapshot<'db> {
     }
 }
 
-fn owner_uid() -> u32 {
-    // SAFETY: geteuid takes no pointers or arguments.
-    unsafe { libc::geteuid() }
-}
-
-fn private_file(meta: &Metadata) -> bool {
-    meta.is_file() && meta.uid() == owner_uid() && meta.nlink() == 1 && meta.mode() & 0o077 == 0
-}
-
-fn read_file(path: &Path) -> Option<File> {
-    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
-    private_file(&file.metadata().ok()?).then_some(file)
-}
-
-fn create_file(path: &Path) -> Option<File> {
-    OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).ok()
-}
-
-fn open_store(path: &Path, source: &Path, files: &Generation) -> Option<(Connection, File)> {
+fn open_store(path: &Path, source: &Path, files: &Generation) -> Option<(Connection, sys::Lock)> {
     let dir = path.parent()?;
     let base = dir.parent()?;
     fs::create_dir_all(base).ok()?;
     if !metadata(base)??.is_dir() {
         return None;
     }
-    let _ = DirBuilder::new().mode(0o700).create(dir);
+    sys::create_private_dir(dir);
     let meta = metadata(dir)??;
-    if !meta.is_dir() || meta.uid() != owner_uid() || meta.mode() & 0o022 != 0 {
+    if !sys::private_dir(dir, &meta) {
         return None;
     }
     let dir = fs::canonicalize(dir).ok()?;
@@ -411,7 +407,7 @@ fn open_store(path: &Path, source: &Path, files: &Generation) -> Option<(Connect
     let source_paths: Vec<_> = std::iter::once(source.to_owned()).chain(SIDECARS.iter().map(|s| sidecar(source, s))).collect();
     let source_ids = [Some(files.main.id), files.wal.as_ref().map(|f| f.id), files.shm];
     for entry in reserved {
-        if source_paths.contains(&entry) || metadata(&entry)?.is_some_and(|m| source_ids.contains(&Some(identity(&m)))) {
+        if source_paths.contains(&entry) || metadata(&entry)?.is_some_and(|m| source_ids.contains(&Some(m.id()))) {
             return None;
         }
     }
@@ -420,11 +416,7 @@ fn open_store(path: &Path, source: &Path, files: &Generation) -> Option<(Connect
         Some(_) => return None,
         None => create_file(&lock_path)?,
     };
-    // SAFETY: The File owns a valid descriptor. Holding this same nonblocking lock through
-    // close also excludes the installer and separate header probes in the same process.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return None;
-    }
+    let lock = sys::lock(lock)?;
     for suffix in SIDECARS {
         if metadata(&sidecar(&path, suffix))?.is_some() {
             // Never recover an unverified journal. The installer's cache cleanup, with
@@ -501,7 +493,7 @@ fn check_schema(db: &Connection, expected: &[&str]) -> Option<()> {
 pub(crate) struct Cache<'db> {
     snapshot: Snapshot<'db>,
     store: Connection,
-    _lock: File,
+    _lock: sys::Lock,
     source: Key,
     generation: Key,
     wal_stamp: Option<Vec<u8>>,
@@ -758,10 +750,22 @@ impl Cache<'_> {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+
+    /// A symbolic link to a file, or `false` where Windows does not let this account make
+    /// one (it needs SeCreateSymbolicLinkPrivilege or Developer Mode).
+    fn symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_file(target, link) {
+            eprintln!("skipping the symbolic link case: {e}");
+            return false;
+        }
+        true
+    }
 
     const KIND: &str = "cache-test";
     const FIRST: &str = "sensitive-run-one";
@@ -770,7 +774,19 @@ mod tests {
     struct Scratch(PathBuf);
 
     impl Scratch {
+        #[cfg(windows)]
         fn new() -> Self {
+            // %TEMP% is under the user's profile, which only the user (and the system) can read.
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("loupe-cache-{}-{}-{next}", std::process::id(), std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        #[cfg(unix)]
+        fn new() -> Self {
+            use std::os::unix::ffi::OsStrExt;
             let name = std::env::temp_dir().join("loupe-cache-XXXXXX");
             let mut name = std::ffi::CString::new(name.as_os_str().as_bytes()).unwrap().into_bytes_with_nul();
             // SAFETY: mkdtemp receives a writable, NUL-terminated pathname.
@@ -792,6 +808,18 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    /// Make the store's directory as a prior run would have. A Unix mode of 0755 already
+    /// passes; Windows folders under %TEMP% inherit entries `open_store` would refuse
+    /// wherever ACLs come from Unix modes (Wine), so make it the way the store does.
+    fn store_dir(store: &Path) {
+        let dir = store.parent().unwrap();
+        #[cfg(unix)]
+        fs::create_dir_all(dir).unwrap();
+        #[cfg(windows)]
+        sys::create_private_dir(dir);
+        assert!(dir.is_dir());
     }
 
     fn writer(path: &Path, wal: bool) -> Connection {
@@ -947,6 +975,30 @@ mod tests {
         assert_eq!(count_facts(&dir.store()), 0, "outside-period rows also retire");
     }
 
+    /// NTFS may leave a file's times as they were until its writer flushes or closes it,
+    /// so a rollback-journal commit must change the pinned generation by content alone.
+    #[cfg(windows)]
+    #[test]
+    fn a_rollback_commit_changes_the_generation_through_the_header_counter() {
+        let dir = Scratch::new();
+        let path = dir.source();
+        let db = writer(&path, false);
+        let generation = || {
+            stable(&path);
+            let reader = reader(&path);
+            reader.execute_batch("BEGIN").unwrap();
+            assert!(data_version(&reader).is_some());
+            PinnedGeneration::capture(&reader, &path).unwrap().counter.unwrap()
+        };
+        let before = generation();
+        db.execute_batch("PRAGMA synchronous=OFF").unwrap();
+        db.execute(
+            r#"UPDATE orchestration_v2_projection_turn_items SET payload_json='{"additions":2}' WHERE ordinal=1"#,
+            [],
+        ).unwrap();
+        assert_ne!(generation(), before);
+    }
+
     #[test]
     fn older_wal_snapshot_cannot_write_after_a_concurrent_commit() {
         let dir = Scratch::new();
@@ -1013,20 +1065,36 @@ mod tests {
             cache.source_token()
         });
         let alias = dir.0.join("alias.db");
-        symlink(&path, &alias).unwrap();
-        using(&alias, &store, |cache| {
-            assert_eq!(cache.lookup_many(KIND, 1, &[FIRST])[FIRST], [1]);
-        });
-        let stale = reader(&path);
-        let probe = Snapshot::probe_with_store(&stale, &path, store.clone()).unwrap();
-        fs::rename(&path, dir.0.join("old.db")).unwrap();
-        writer(&path, false);
-        stable(&path);
-        assert!(!match_worker(&path, &store, &token));
-        assert!(Snapshot::probe_with_store(&stale, &path, store.clone()).is_none());
-        stale.execute_batch("BEGIN").unwrap();
-        assert!(probe.open(&stale).is_none());
-        stale.execute_batch("ROLLBACK").unwrap();
+        if symlink(&path, &alias) {
+            using(&alias, &store, |cache| {
+                assert_eq!(cache.lookup_many(KIND, 1, &[FIRST])[FIRST], [1]);
+            });
+        }
+        #[cfg(unix)]
+        {
+            let stale = reader(&path);
+            let probe = Snapshot::probe_with_store(&stale, &path, store.clone()).unwrap();
+            fs::rename(&path, dir.0.join("old.db")).unwrap();
+            writer(&path, false);
+            stable(&path);
+            assert!(!match_worker(&path, &store, &token));
+            assert!(Snapshot::probe_with_store(&stale, &path, store.clone()).is_none());
+            stale.execute_batch("BEGIN").unwrap();
+            assert!(probe.open(&stale).is_none());
+            stale.execute_batch("ROLLBACK").unwrap();
+        }
+        // SQLite's Windows VFS opens files without FILE_SHARE_DELETE (os_win.c winOpen), so
+        // no handle can go stale: the source cannot be renamed while a connection holds it.
+        #[cfg(windows)]
+        {
+            let stale = reader(&path);
+            assert!(fs::rename(&path, dir.0.join("old.db")).is_err());
+            drop(stale);
+            fs::rename(&path, dir.0.join("old.db")).unwrap();
+            writer(&path, false);
+            stable(&path);
+            assert!(!match_worker(&path, &store, &token));
+        }
         using(&path, &store, |cache| {
             assert!(cache.lookup_many(KIND, 1, &[FIRST]).is_empty());
         });
@@ -1049,15 +1117,19 @@ mod tests {
             db.execute_batch("ROLLBACK").unwrap();
         };
         miss(&path);
-        fs::create_dir_all(store.parent().unwrap()).unwrap();
-        symlink(&path, &store).unwrap();
-        miss(&store);
-        assert_eq!(fs::read(&path).unwrap(), before);
-        fs::remove_file(&store).unwrap();
-        fs::hard_link(&path, &store).unwrap();
-        assert!(Snapshot::probe_with_store(&db, &path, store.clone()).is_none());
-        assert_eq!(fs::read(&path).unwrap(), before);
-        fs::remove_file(&store).unwrap();
+        store_dir(&store);
+        if symlink(&path, &store) {
+            miss(&store);
+            assert_eq!(fs::read(&path).unwrap(), before);
+            fs::remove_file(&store).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            fs::hard_link(&path, &store).unwrap();
+            assert!(Snapshot::probe_with_store(&db, &path, store.clone()).is_none());
+            assert_eq!(fs::read(&path).unwrap(), before);
+            fs::remove_file(&store).unwrap();
+        }
         stable(&path);
         create_file(&store).unwrap().write_all(b"foreign bytes").unwrap();
         miss(&store);
@@ -1068,6 +1140,19 @@ mod tests {
         let future = fs::read(&store).unwrap();
         miss(&store);
         assert_eq!(fs::read(&store).unwrap(), future);
+        // No name of a file SQLite holds open can be removed (os_win.c shares no delete),
+        // so the hard link is made and removed with the source closed.
+        #[cfg(windows)]
+        {
+            drop(db);
+            fs::remove_file(&store).unwrap();
+            fs::hard_link(&path, &store).unwrap();
+            let db = reader(&path);
+            assert!(Snapshot::probe_with_store(&db, &path, store.clone()).is_none());
+            drop(db);
+            assert_eq!(fs::read(&path).unwrap(), before);
+            fs::remove_file(&store).unwrap();
+        }
     }
 
     #[test]
@@ -1262,7 +1347,7 @@ mod tests {
         let path = dir.source();
         let store = dir.store();
         writer(&path, false);
-        fs::create_dir(store.parent().unwrap()).unwrap();
+        store_dir(&store);
         create_file(&store.with_file_name("insights.owner")).unwrap().write_all(OWNER).unwrap();
         create_file(&store).unwrap();
         {
