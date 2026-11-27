@@ -493,6 +493,12 @@ impl Screen {
         }
     }
 
+    /// The Windows integration test also handles ConPTY's relative cursor motion and erases.
+    #[cfg(windows)]
+    pub fn cursor(&self) -> (usize, usize) {
+        (self.x, self.y)
+    }
+
     fn feed(&mut self, b: u8) {
         if !self.esc.is_empty() || b == 0x1b {
             self.last = None;
