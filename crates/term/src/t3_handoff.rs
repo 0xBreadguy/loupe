@@ -4,6 +4,9 @@
 //! confirmation flow, exact payload preview, project/model picker, quick-reply composer,
 //! SSH-safe launch behavior, and `--demo` / `--db` safety guards.
 
+#[cfg(windows)]
+mod windows;
+
 use crate::platform::Wake;
 use loupe_core::{
     handoff::{self, HandoffState, ModelChoice, SendPreset},
@@ -14,7 +17,7 @@ use loupe_core::{
 };
 use std::{
     ffi::OsString,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
@@ -25,6 +28,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+#[cfg(unix)]
+use std::fs::OpenOptions;
 
 const MAX_DRAFT_CHARS: usize = 400;
 const MAX_CLI_OUTPUT_BYTES: usize = 64 * 1024;
@@ -857,6 +863,8 @@ pub(super) fn collect_projects(
 /// plus its exact `(dev, ino, uid, mode)` identity for immediate pre-exec revalidation.
 struct ValidatedBinary {
     path: PathBuf,
+    #[cfg(windows)]
+    _guards: Vec<File>,
     #[cfg(unix)]
     _guard: File,
     #[cfg(unix)]
@@ -882,6 +890,12 @@ fn find_t3_binary_in(
     path_env: Option<&std::ffi::OsStr>,
     home_env: Option<&std::ffi::OsStr>,
 ) -> Result<ValidatedBinary, String> {
+    #[cfg(windows)]
+    {
+        let _ = home_env;
+        return windows::find(path_env);
+    }
+    #[cfg(unix)]
     if let Some(path_val) = path_env {
         for dir in std::env::split_paths(path_val) {
             if dir.as_os_str().is_empty() || !dir.is_absolute() {
@@ -893,6 +907,7 @@ fn find_t3_binary_in(
             }
         }
     }
+    #[cfg(unix)]
     if let Some(home) = home_env.filter(|h| !h.is_empty()) {
         let home_path = Path::new(home);
         if home_path.is_absolute() {
@@ -902,6 +917,7 @@ fn find_t3_binary_in(
             }
         }
     }
+    #[cfg(unix)]
     Err("t3 CLI not found in trusted PATH directories".into())
 }
 
@@ -939,6 +955,7 @@ fn trusted_child_path_from(path_env: Option<&std::ffi::OsStr>) -> Result<OsStrin
         .map_err(|_| "failed to construct trusted PATH for t3 CLI".into())
 }
 
+#[cfg(unix)]
 fn validate_trusted_executable(candidate: &Path) -> Option<ValidatedBinary> {
     if !candidate.is_absolute() {
         return None;
@@ -981,18 +998,16 @@ fn validate_trusted_executable(candidate: &Path) -> Option<ValidatedBinary> {
             mode,
         })
     }
-    #[cfg(not(unix))]
-    {
-        let meta = fs::metadata(&canon).ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        Some(ValidatedBinary { path: canon })
-    }
+}
+
+#[cfg(windows)]
+fn is_safe_dir_tree(dir: &Path) -> bool {
+    windows::trusted_chain(dir, false).is_some()
 }
 
 /// Verify `dir` and EVERY ancestor directory up to `/` is a directory owned by root or the
 /// effective user and is neither group-writable nor world-writable (`mode & 0o022 == 0`).
+#[cfg(unix)]
 fn is_safe_dir_tree(dir: &Path) -> bool {
     if !dir.is_absolute() {
         return false;
@@ -1043,7 +1058,7 @@ fn has_gui_display_with(var: &dyn Fn(&str) -> Option<OsString>) -> bool {
             return false;
         }
     }
-    if cfg!(target_vendor = "apple") {
+    if cfg!(any(windows, target_vendor = "apple")) {
         true
     } else {
         var("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
@@ -1137,6 +1152,7 @@ fn read_stream_capped<R: Read>(
     out
 }
 
+#[cfg(unix)]
 fn kill_and_reap_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
@@ -1160,6 +1176,19 @@ fn run_bounded_command(
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<BoundedOutput, String> {
+    #[cfg(windows)]
+    if let Some(binary) = validated {
+        if binary
+            .path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd"))
+        {
+            windows::validate_batch(&cmd)?;
+        }
+        // npm shims may resolve node.exe through cmd's current-directory search.
+        cmd.current_dir(binary.path.parent().ok_or("invalid t3 executable path")?);
+        cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+    }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1209,6 +1238,10 @@ fn run_bounded_command(
         }
     }
 
+    #[cfg(windows)]
+    let (mut child, job) =
+        windows::spawn_in_job(&mut cmd).map_err(|e| format!("failed to run t3: {e}"))?;
+    #[cfg(unix)]
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -1217,6 +1250,15 @@ fn run_bounded_command(
         Err(e) => return Err(format!("failed to run t3: {e}")),
     };
 
+    #[cfg(windows)]
+    let kill_and_reap_group = |child: &mut std::process::Child| {
+        use std::os::windows::io::AsRawHandle;
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(job.as_raw_handle(), 1);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let stdin_pipe = child.stdin.take();
@@ -1525,7 +1567,14 @@ mod tests {
         assert!(validate_project_arg("bad\nid").is_err());
         assert!(validate_project_arg("bad\u{202E}id").is_err());
 
-        assert!(validate_base_dir(Path::new("/home/alice/.t3")).is_ok());
+        assert!(
+            validate_base_dir(if cfg!(windows) {
+                Path::new(r"C:\Users\Alice\.t3")
+            } else {
+                Path::new("/home/alice/.t3")
+            })
+            .is_ok()
+        );
         assert!(validate_base_dir(Path::new("relative/dir")).is_err());
         assert!(validate_base_dir(Path::new("/home/alice/\u{202E}t3")).is_err());
         assert!(validate_base_dir(Path::new("/home/alice/\nt3")).is_err());
