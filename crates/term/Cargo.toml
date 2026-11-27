@@ -14,7 +14,7 @@ frame-stream = ["loupe-core/frame-stream"]
 [dependencies]
 loupe-core = { path = "../core" }
 
-# Every operating-system call is in `src/platform`. Unix uses libc; the Windows stubs use std only.
+# Every operating-system call is in `src/platform`. Unix uses libc and Windows uses windows-sys.
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
