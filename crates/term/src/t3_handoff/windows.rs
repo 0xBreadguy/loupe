@@ -17,7 +17,7 @@ pub(super) fn validate_batch(cmd: &Command) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn find(path_env: Option<&std::ffi::OsStr>) -> Result<ValidatedBinary, String> {
+pub(super) fn find_t3_binary() -> Result<ValidatedBinary, String> {
     // DesktopCliShim.ts installs baseDir/bin/t3.cmd; npm puts its
     // shim on PATH. Only these two executable formats have launch rules.
 
@@ -29,6 +29,14 @@ pub(super) fn find(path_env: Option<&std::ffi::OsStr>) -> Result<ValidatedBinary
         std::env::current_dir().ok().as_deref(),
         loupe_core::product::PLATFORM_HOME_RULES,
     );
+    find_in(std::env::var_os("PATH").as_deref(), &ext, &base)
+}
+
+fn find_in(
+    path_env: Option<&std::ffi::OsStr>,
+    ext: &str,
+    base: &Path,
+) -> Result<ValidatedBinary, String> {
     for dir in path_env
         .into_iter()
         .flat_map(std::env::split_paths)
@@ -131,8 +139,10 @@ mod tests {
     fn handoff_preserves_native_arguments_and_refuses_ambiguous_batch_arguments() {
         let root = std::env::temp_dir().join(format!("loupe-handoff-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        let exe = root.join("t3.exe");
-        let batch = root.join("t3.cmd");
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let exe = bin.join("t3.exe");
+        let batch = bin.join("t3.cmd");
         fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
         fs::write(&batch, "@echo off\r\n\"%~dp0t3.exe\" %*\r\n").unwrap();
         let recorder = "t3_handoff::windows::tests::argv_recorder";
@@ -141,12 +151,16 @@ mod tests {
             (&batch, "two words"),
             (&batch, "% ^ & \""),
         ] {
-            let validated = ValidatedBinary {
-                path: path.clone(),
-                _guards: trusted_chain(path, true).expect("trusted scratch install"),
-            };
+            let validated = if path == &exe {
+                find_in(Some(bin.as_os_str()), ".exe;.cmd", &root)
+            } else {
+                // The desktop fallback must work with no PATH entry.
+                find_in(None, ".cmd;.exe", &root)
+            }
+            .expect("trusted scratch install");
+            assert_eq!(&validated.path, path);
             let args = ["--exact", recorder, "--nocapture", "--skip", argument];
-            let mut cmd = Command::new(path);
+            let mut cmd = Command::new(&validated.path);
             cmd.args(args).env("LOUPE_TEST_ARGV_RECORDER", "1");
             let result = run_bounded_command(
                 cmd,

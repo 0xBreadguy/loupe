@@ -877,25 +877,24 @@ struct ValidatedBinary {
     mode: u32,
 }
 
+#[cfg(windows)]
+use windows::find_t3_binary;
+
 /// Resolve `t3` only from trusted absolute PATH directories or `$HOME/.local/bin`,
 /// verifying ownership (root or effective user) and non-group/world-writability on the
 /// executable AND every ancestor directory component from `/` down.
+#[cfg(unix)]
 fn find_t3_binary() -> Result<ValidatedBinary, String> {
     let path_env = std::env::var_os("PATH");
     let home_env = std::env::var_os("HOME");
     find_t3_binary_in(path_env.as_deref(), home_env.as_deref())
 }
 
+#[cfg(unix)]
 fn find_t3_binary_in(
     path_env: Option<&std::ffi::OsStr>,
     home_env: Option<&std::ffi::OsStr>,
 ) -> Result<ValidatedBinary, String> {
-    #[cfg(windows)]
-    {
-        let _ = home_env;
-        return windows::find(path_env);
-    }
-    #[cfg(unix)]
     if let Some(path_val) = path_env {
         for dir in std::env::split_paths(path_val) {
             if dir.as_os_str().is_empty() || !dir.is_absolute() {
@@ -907,7 +906,6 @@ fn find_t3_binary_in(
             }
         }
     }
-    #[cfg(unix)]
     if let Some(home) = home_env.filter(|h| !h.is_empty()) {
         let home_path = Path::new(home);
         if home_path.is_absolute() {
@@ -917,7 +915,6 @@ fn find_t3_binary_in(
             }
         }
     }
-    #[cfg(unix)]
     Err("t3 CLI not found in trusted PATH directories".into())
 }
 

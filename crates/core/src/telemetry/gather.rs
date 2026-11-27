@@ -343,7 +343,7 @@ pub fn gather(
         match (policy, registry) {
             (file, Read::Absent) => file,
             (Read::Absent, registry) => registry,
-            (_, Read::Unreadable(err)) => Read::Unreadable(err),
+            (Read::Unreadable(err), _) | (_, Read::Unreadable(err)) => Read::Unreadable(err),
             _ => Read::Invalid {
                 reason: "policy file and registry policy both present".into(),
                 attempted_telemetry_off: false,

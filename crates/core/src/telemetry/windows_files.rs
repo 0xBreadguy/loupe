@@ -44,6 +44,12 @@ pub(super) fn open_chain(path: &Path, read: bool, pin: bool) -> io::Result<Vec<F
     };
     let access = FILE_READ_ATTRIBUTES | SYNCHRONIZE | if pin { READ_CONTROL } else { 0 };
     let root = PathBuf::from(format!("{}:\\", char::from(drive)));
+    // GetDriveTypeW returns 2/3/5/6 for removable, fixed, CD-ROM and RAM
+    // disks. Reject mapped network drives before opening a root directory.
+    let root_name: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
+    if !matches!(unsafe { GetDriveTypeW(root_name.as_ptr()) }, 2 | 3 | 5 | 6) {
+        return Err(invalid());
+    }
     let first = OpenOptions::new()
         .access_mode(access | FILE_TRAVERSE)
         .share_mode(share)
@@ -218,7 +224,8 @@ fn safe_acl(file: &File, user: PSID, ancestor: bool) -> bool {
 /// Pins a local handoff program or child PATH directory after checking its ancestry.
 pub fn trusted_chain(path: &Path, executable: bool) -> Option<Vec<File>> {
     let files = open_chain(path, executable, true).ok()?;
-    if files.last()?.metadata().ok()?.is_file() != executable {
+    let leaf = files.last()?.metadata().ok()?;
+    if (executable && !leaf.is_file()) || (!executable && !leaf.is_dir()) {
         return None;
     }
     unsafe {
