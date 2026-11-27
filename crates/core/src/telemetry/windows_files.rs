@@ -182,6 +182,13 @@ fn safe_acl(file: &File, user: PSID, ancestor: bool) -> bool {
         if owner.is_null() || acl.is_null() || !trusted_sid(owner, user) {
             return false;
         }
+        acl_is_safe(acl, user, ancestor)
+    }
+}
+
+// The caller owns the security descriptor backing the non-null, valid ACL.
+unsafe fn acl_is_safe(acl: *const ACL, user: PSID, ancestor: bool) -> bool {
+    unsafe {
         let mut writes = DELETE
             | WRITE_DAC
             | WRITE_OWNER
@@ -294,49 +301,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_world_writable_file_is_never_a_trusted_command() {
-        let dir = std::env::temp_dir().join(format!("loupe-acl-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("t3.exe");
-        // CREATE_NEW ensures this handle can change only our own fixture.
-        let file = OpenOptions::new()
-            .access_mode(WRITE_DAC | FILE_WRITE_DATA)
-            .create_new(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        unsafe {
-            let mut sd = null_mut();
-            assert_ne!(
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    windows_sys::w!("D:P(A;;FA;;;WD)"),
-                    SDDL_REVISION_1,
-                    &mut sd,
-                    null_mut()
-                ),
-                0
-            );
-            let _sd = Local(sd);
-            let (mut present, mut dacl, mut defaulted) = (0, null_mut(), 0);
-            assert_ne!(
-                GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted),
-                0
-            );
-            assert_eq!(
-                SetSecurityInfo(
-                    file.as_raw_handle(),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    null_mut(),
-                    null_mut(),
-                    dacl,
-                    null_mut()
-                ),
-                ERROR_SUCCESS
-            );
+    fn rejects_write_access_for_everyone_and_accepts_read_access() {
+        // A real security descriptor tests the same ACE decoder used on
+        // file handles, including on Wine filesystems that synthesize ACLs.
+        for (sddl, expected) in [
+            (windows_sys::w!("D:P(A;;FA;;;WD)"), false),
+            (windows_sys::w!("D:P(A;;GRGX;;;WD)"), true),
+            (windows_sys::w!("D:P(A;;FA;;;BA)"), true),
+        ] {
+            unsafe {
+                let mut sd = null_mut();
+                assert_ne!(
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        sddl,
+                        SDDL_REVISION_1,
+                        &mut sd,
+                        null_mut()
+                    ),
+                    0
+                );
+                let _sd = Local(sd);
+                let (mut present, mut dacl, mut defaulted) = (0, null_mut(), 0);
+                assert_ne!(
+                    GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted),
+                    0
+                );
+                assert!(present != 0 && !dacl.is_null());
+                assert_eq!(acl_is_safe(dacl, null_mut(), false), expected);
+            }
         }
-        drop(file);
-        assert!(trusted_chain(&path, true).is_none());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
