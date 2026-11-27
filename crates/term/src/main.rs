@@ -4,8 +4,10 @@
 //! `--status`, `--interval`, `--calm`), and the experiment flags when one is present.
 //! Whatever is not answered without a screen is presented here. The loop blocks in
 //! `platform::wait` until the terminal has input, a signal arrives, or the host's next wake;
-//! a calm fixed snapshot does not wake at all. Every operating-system call is in `platform`.
-use std::io::{self, IsTerminal, Write};
+//! Windows also polls for viewport resizes. The operating-system calls are in `platform`.
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::io::IsTerminal;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -18,7 +20,7 @@ use loupe_core::{
     product::{self, Command, Database, Origin},
     recap, source, terminal, theme, trace, trace_live, trace_view,
 };
-use loupe_term::platform::{self, Wake, Waker};
+use loupe_term::platform::{self, Wake};
 use loupe_term::{
     BACKGROUND_QUERY, Encoder, Event, GRAPHEME_ON, Parser, Probe, Report, compose, probe_wanted,
     startup_probe_for,
@@ -66,7 +68,7 @@ fn timeout(wake: Option<Instant>, esc: Option<Instant>) -> Option<Duration> {
     deadline.map(|when| when.saturating_duration_since(Instant::now()))
 }
 
-fn setup(s: &mut State, h: &mut Host, wake: Waker) {
+fn setup(s: &mut State, h: &mut Host, wake: &Wake) {
     if let Some(themes) = &h.themes {
         s.palette = themes.palette();
         s.themes = true;
@@ -98,12 +100,13 @@ fn setup(s: &mut State, h: &mut Host, wake: Waker) {
             s.t3_link = true;
             let (sender, receiver) = mpsc::channel();
             let (tx, rx) = mpsc::channel();
+            let waker = wake.waker();
             std::thread::spawn(move || {
                 while let Ok(title) = receiver.recv() {
                     if tx.send(title).is_err() {
                         break;
                     }
-                    wake.wake();
+                    waker.wake();
                 }
             });
             if let Ok(watch) = integration::FocusWatcher::start(dir, sender) {
@@ -112,7 +115,8 @@ fn setup(s: &mut State, h: &mut Host, wake: Waker) {
             }
         }
     }
-    host::start_live(h, s.interval, move || wake.wake());
+    let waker = wake.waker();
+    host::start_live(h, s.interval, move || waker.wake());
 }
 
 /// Trace the selected row's own demo history or its live thread. Live delegates with no
@@ -477,7 +481,7 @@ fn present(wake: Arc<Wake>, launch: Launch) -> Result<(), Box<dyn std::error::Er
     let replay = cli::option("--replay")
         .map(|path| host::load_replay(std::path::Path::new(&path)))
         .transpose()?;
-    setup(&mut state, &mut host, wake.waker());
+    setup(&mut state, &mut host, &wake);
     let mut clock = TermClock {
         now: 0.,
         wake: None,
@@ -590,6 +594,11 @@ fn present(wake: Arc<Wake>, launch: Launch) -> Result<(), Box<dyn std::error::Er
         };
         clock.wake = None;
         let signals = platform::take_signals();
+        // A Windows close handler can already have restored the console on its own thread.
+        #[cfg(windows)]
+        if signals.quit {
+            break;
+        }
         if signals.resized {
             // A terminal also signals when only the window's pixel size changed, or nothing did.
             // The original ignores a resize to the size it already has, and so does this: a
@@ -1054,7 +1063,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if std::env::args().any(|a| a == "--frame-stream") {
             return stream_check::run();
         }
-        if !io::stdout().is_terminal() {
+        #[cfg(windows)]
+        let terminal = platform::is_console();
+        #[cfg(unix)]
+        let terminal = io::stdout().is_terminal();
+        if !terminal {
             return Err("stdout is not a terminal".into());
         }
         let state = cli::init();
@@ -1079,7 +1092,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         else {
             unreachable!("product::headless answers every other command");
         };
+        #[cfg(unix)]
         product::ensure_terminal();
+        #[cfg(windows)]
+        if !platform::is_console() {
+            let _ = io::stderr().write_all(product::NOT_A_TERMINAL.as_bytes());
+            std::process::exit(1);
+        }
         // The theme is settled before the screen is taken, so a bad --theme is said plainly.
         let themes = if theme::disabled() {
             None
