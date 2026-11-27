@@ -5,7 +5,7 @@ so you can try every key without touching your own data.
 
 ## A window of its own
 
-`loupe --window` opens the dashboard in a dedicated window (Linux only): [foot](https://codeberg.org/dnkl/foot) when it's installed,
+`loupe --window` opens the dashboard in a dedicated window. On Windows that's a Windows Terminal window (or a new console window without it). On Linux it's [foot](https://codeberg.org/dnkl/foot) when it's installed,
 otherwise your default terminal through `xdg-terminal-exec`, otherwise
 `$TERMINAL -e`. Under Hyprland, `--window` focuses the dashboard instead when
 it's already open with its app id, which foot always sets and
@@ -49,7 +49,7 @@ In Storage, use the arrows or wheel to select a row, Space to fold a project,
 Enter to open an eligible thread in T3 Code, `f` to start a T3 Code thread to
 inspect and clean up the selected worktrees or build caches (asks first, with
 two-step confirmation), and `r` to measure again. Press `s` or Esc to return to
-the dashboard. Disk measurements are available with the live dashboard on Linux. The
+the dashboard. Disk measurements are available with the live dashboard on Linux and Windows. The
 demo uses sample sizes, and an explicit `--db` leaves filesystem measurements
 unavailable.
 
@@ -118,7 +118,7 @@ Options:
 | `--help` | list the options |
 
 Recap and Tools read directly by default. Set `LOUPE_CACHE=1` to reuse
-facts for finished runs on supported Linux filesystems.
+facts for finished runs on supported Linux filesystems and on local NTFS or ReFS on Windows.
 `LOUPE_NO_CACHE=1` takes precedence.
 
 By default it reads `~/.t3/userdata/statev2.sqlite`. If your T3 data lives

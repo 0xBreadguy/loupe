@@ -80,7 +80,7 @@ The short list is in the [README](../README.md). This is the long one.
   `Enter` opens the thread in T3 for full output. A failed call does not by
   itself mean the agent's task failed; even a search with no matches can
   return a nonzero exit code.
-- Press `s` for Storage. On Linux it measures worktrees and agent scratch in
+- Press `s` for Storage. On Linux and Windows it measures worktrees and agent scratch in
   the background, with a subtotal for `target` and `node_modules`. It groups
   settled and gone folders and shows unassigned sizes in Other.
 - When a watched volume falls below 10% free or 1 GiB available, a single

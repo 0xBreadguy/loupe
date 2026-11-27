@@ -30,7 +30,7 @@ bar.
 | --- | --- |
 | **Linux**, x86-64 and ARM | Supported. Linux archives are built on Ubuntu 22.04. See `BUILD-INFO` for the required glibc version. |
 | **macOS** 11 or later, Apple silicon and Intel | Preview. It runs, but there's no installer or menu bar item yet |
-| **Windows** 10 or 11, x86-64 and ARM | Supported; real-Windows verification TODO(windows-verify) |
+| **Windows** 10 or 11, x86-64 and ARM | Preview. Everything the Linux build does, with a PowerShell installer. Tested on GitHub's Windows runners, not on a Windows desktop yet |
 | **Bar widget** | Omarchy only |
 | **Terminals** | Anything with 256 colors or better. Checked in foot, kitty, Alacritty, Ghostty, WezTerm, VTE terminals and tmux |
 | **T3 Code** | The desktop app, on the same machine |
@@ -75,6 +75,10 @@ The Omarchy bar widget:
 ```sh
 omarchy plugin add https://github.com/0xBreadguy/loupe --enable
 ```
+
+Windows: download the zip for your machine, check it against `SHA256SUMS`, and
+run `install.ps1` from the unpacked folder. The steps are in
+[docs/install.md](docs/install.md#windows-preview).
 
 Building from source, keeping the Mac build on your `PATH`, updating and
 removing are all in [docs/install.md](docs/install.md).

@@ -7,7 +7,7 @@ local database.
 | --- | --- | --- |
 | Linux, x86-64 or ARM | Supported | [release archive](#linux-from-a-release) or [source](#linux-from-source) |
 | macOS 11 or later, Apple silicon or Intel | Preview | [release archive](#macos-preview), no installer yet |
-| Windows 10 or 11, x86-64 or ARM | Supported; real-Windows verification TODO(windows-verify) | [release zip](#windows) or [source](#windows-from-source) |
+| Windows 10 or 11, x86-64 or ARM | Preview | [release zip](#windows-preview) or [source](#windows-from-source) |
 | Omarchy bar widget | Omarchy only | [plugin](#the-omarchy-bar-widget) |
 
 To look before you install, unpack a release archive and run
@@ -102,9 +102,13 @@ isn't signed by an Apple developer account, so download it with `curl` as
 above: macOS may block a copy downloaded with a browser.
 
 
-## Windows
+## Windows (preview)
 
-Windows 10 or 11, x86-64 or ARM. The release builds use the MSVC target. They
+Windows 10 or 11, x86-64 or ARM. The Windows build does everything the Linux
+build does except the Omarchy bar widget. Its tests run on GitHub's Windows
+runners, but nobody has used it on a Windows desktop yet, so it's a preview:
+the `--window` launcher, the Start-menu shortcut and handing off to an
+installed T3 Code are the parts most likely to need fixes. The release builds use the MSVC target. They
 need the Universal CRT (part of Windows 10 and later) and may need the Microsoft
 Visual C++ Redistributable when `VCRUNTIME140.dll` is not already installed.
 TODO(windows-verify): measure the exact DLL imports of the MSVC artifacts on real Windows.
@@ -147,10 +151,8 @@ yourself or run the printed path.
 `loupe --window` first tries Windows Terminal as
 `wt.exe -w loupe new-tab --title Loupe ...`; the named window means a second
 launch reuses the existing Loupe window. Without `wt.exe` it starts the program
-in a new console window. TODO(windows-verify): confirm both branches and the
-window reuse on real Windows; so far wine has checked only the batch launcher's
-argument serialization with a stand-in PowerShell, while Linux PowerShell has checked
-the generated helper's normal pass-through and missing-program paths.
+in a new console window. Neither path has been tried on a Windows desktop yet;
+if `--window` misbehaves, `loupe` in any terminal is the same dashboard.
 
 ## Windows, from source
 
@@ -173,7 +175,7 @@ for the cases that need them:
 | Option | What it does |
 | --- | --- |
 | `--name NAME` | install under another name: its own command, program folder, launcher entry, cache folder and window id. Two names never touch each other's installed files (source builds share `${XDG_CACHE_HOME:-~/.cache}/loupe/target` and themes still read `~/.config/loupe/`), so you can try a new build beside the one you use, or avoid a command-name clash (for example with GNOME's Image Viewer at `/usr/bin/loupe` on Fedora) |
-| `--title TITLE` | display name in the app launcher and `--window` title (default: `Loupe`, or `Loupe (NAME)` for another `--name`). On Windows the Start-menu shortcut keeps the default file name so uninstall can find it; the custom title applies to the window. TODO(windows-verify): confirm what Windows Start displays |
+| `--title TITLE` | display name in the app launcher and `--window` title (default: `Loupe`, or `Loupe (NAME)` for another `--name`). On Windows the Start-menu shortcut keeps the default file name so uninstall can find it; the custom title applies to the window. |
 | `--binary PATH` | install a program that's already built, from a release or your own build, without `cargo` |
 | `--uninstall` | remove what an install with that name wrote, and nothing else |
 | `--add-path` | Windows only: add `%LOCALAPPDATA%\Programs\bin` to the user `PATH`. Off by default |
