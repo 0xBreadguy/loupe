@@ -1183,6 +1183,18 @@ fn classify_server(runtime: &Read<Runtime>, sys: &dyn System) -> Server {
     }
 }
 
+/// Windows shells, by executable name without `.exe` (platform `process_stat`'s `comm`):
+/// Command Prompt, Windows PowerShell, PowerShell 7, and Git for Windows' bash (already above).
+fn is_windows_shell(comm_lower: &str) -> bool {
+    matches!(comm_lower, "cmd" | "powershell" | "pwsh")
+}
+
+/// The Windows desktop: Explorer (Start menu, taskbar and shortcuts start programs as its
+/// children) and T3's desktop app, whose executable is `T3 Code (Beta).exe`.
+fn is_windows_desktop(comm_lower: &str) -> bool {
+    comm_lower == "explorer" || comm_lower.starts_with("t3 code")
+}
+
 fn classify_ancestry(start_ppid: u32, loupe_ancestors: &[u32], sys: &dyn System) -> Launch {
     let mut cur = start_ppid;
     let mut seen = Vec::new();
@@ -1199,7 +1211,8 @@ fn classify_ancestry(start_ppid: u32, loupe_ancestors: &[u32], sys: &dyn System)
         if matches!(
             comm_lower.as_str(),
             "bash" | "zsh" | "fish" | "sh" | "dash" | "nu" | "xonsh" | "elvish"
-        ) {
+        ) || (cfg!(windows) && is_windows_shell(&comm_lower))
+        {
             let same = loupe_ancestors.contains(&cur);
             return Launch::Shell {
                 comm: st.comm,
@@ -1220,7 +1233,8 @@ fn classify_ancestry(start_ppid: u32, loupe_ancestors: &[u32], sys: &dyn System)
                     | "electron"
                     | "t3code"
             ) || comm_lower.contains("t3-code")
-                || comm_lower.contains("launcher"))
+                || comm_lower.contains("launcher")
+                || (cfg!(windows) && is_windows_desktop(&comm_lower)))
         {
             desktop_comm = Some(st.comm.clone());
         }
@@ -1888,4 +1902,55 @@ fn detect_shell_rc_source(home_dir: &Path, shell: &EnvSet) -> Option<ShellRcSour
         }
     }
     None
+}
+
+#[cfg(all(test, windows))]
+mod windows_launch_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct Tree(HashMap<u32, (&'static str, u32)>);
+
+    impl System for Tree {
+        fn alive(&self, _pid: u32) -> ProcessAlive {
+            ProcessAlive::Alive
+        }
+        fn stat(&self, pid: u32) -> Option<ProcStat> {
+            self.0.get(&pid).map(|(comm, ppid)| ProcStat {
+                comm: (*comm).into(),
+                ppid: *ppid,
+                started_ms: None,
+            })
+        }
+        fn loupe_ancestors(&self) -> Vec<u32> {
+            vec![30]
+        }
+    }
+
+    /// A T3 server started from PowerShell is a shell launch; one started by T3's desktop app,
+    /// itself started from Explorer, is a desktop launch named after the app.
+    #[test]
+    fn windows_shells_and_the_desktop_are_recognised() {
+        let tree = Tree(HashMap::from([
+            (10, ("node", 20)),
+            (20, ("pwsh", 30)),
+            (30, ("WindowsTerminal", 4)),
+            (40, ("node", 50)),
+            (50, ("T3 Code (Beta)", 60)),
+            (60, ("explorer", 4)),
+            (70, ("cmd", 30)),
+        ]));
+        assert!(matches!(
+            classify_ancestry(20, &tree.loupe_ancestors(), &tree),
+            Launch::Shell { ref comm, same_as_loupe: false } if comm == "pwsh"
+        ));
+        assert!(matches!(
+            classify_ancestry(70, &tree.loupe_ancestors(), &tree),
+            Launch::Shell { ref comm, .. } if comm == "cmd"
+        ));
+        assert!(matches!(
+            classify_ancestry(50, &tree.loupe_ancestors(), &tree),
+            Launch::Desktop(ref comm) if comm == "T3 Code (Beta)"
+        ));
+    }
 }
