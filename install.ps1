@@ -194,7 +194,9 @@ $launcherPath = Join-Path $binDir "$Name.cmd"
 $programPath = Join-Path $appDir 'loupe-term.exe'
 $windowScriptPath = Join-Path $appDir 'loupe-launch.ps1'
 $installMarkerPath = Join-Path $appDir '.loupe-install'
-$cacheDir = Join-Path $localAppData $Name
+# The program keeps its Insights cache in %LOCALAPPDATA%\<name>\cache (crates/core/src/cache_path.rs).
+$cacheParent = Join-Path $localAppData $Name
+$cacheDir = Join-Path $cacheParent 'cache'
 
 function Test-ReparsePoint([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) {
@@ -309,7 +311,7 @@ function Remove-LoupeCache {
     $owner = Join-Path $cacheDir 'insights.owner'
     $lock = Join-Path $cacheDir 'insights.lock'
     $database = Join-Path $cacheDir 'insights.sqlite3'
-    if ((Test-ReparsePoint $localAppData) -or (Test-ReparsePoint $cacheDir)) {
+    if ((Test-ReparsePoint $localAppData) -or (Test-ReparsePoint $cacheParent) -or (Test-ReparsePoint $cacheDir)) {
         Write-ErrLine "Leaving cache at ${cacheDir}: its directory is a symbolic link."
         return
     }
@@ -326,15 +328,18 @@ function Remove-LoupeCache {
     if ($ownerText -ne 'loupe insights cache v1' -and $ownerText -ne 't3-agents insights cache v1') {
         return
     }
+    # Hold the lock file open with no sharing until the files are gone, as install.sh holds its
+    # flock: a program starting meanwhile cannot open the lock, so it reads without the cache.
+    $lockStream = $null
     if ((Test-Path -LiteralPath $lock -PathType Leaf) -and -not (Test-ReparsePoint $lock)) {
         try {
-            $stream = New-Object System.IO.FileStream($lock, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-            $stream.Close()
+            $lockStream = New-Object System.IO.FileStream($lock, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
         } catch {
             Write-ErrLine "Leaving cache at ${cacheDir}: it is in use or cannot be locked; remove it after closing the program."
             return
         }
     }
+    try {
     $owned = $false
     if ((Test-Path -LiteralPath $database -PathType Leaf) -and -not (Test-ReparsePoint $database)) {
         try {
@@ -364,6 +369,9 @@ function Remove-LoupeCache {
         }
     }
     Remove-Item -LiteralPath $owner -Force
+    } finally {
+        if ($lockStream) { $lockStream.Close() }
+    }
 }
 
 function Test-PathContainsFolder([string]$PathValue, [string]$Folder) {

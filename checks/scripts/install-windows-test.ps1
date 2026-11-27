@@ -179,6 +179,36 @@ try {
     $again = Invoke-Installer 'install' @('--uninstall')
     Check 'uninstall rerun output' ($again.Stdout -eq "Nothing to remove for loupe.`n") $again.Stdout
 
+    # Uninstall removes an idle Loupe Insights cache from %LOCALAPPDATA%\<name>\cache, where the
+    # program keeps it, and leaves the lock file, as install.sh does. A held lock leaves it all.
+    Set-CaseEnvironment 'cache' | Out-Null
+    $cacheBinary = Write-StandInBinary 'cache'
+    $cacheInstall = Invoke-Installer 'cache' @('--binary', $cacheBinary)
+    Check 'cache case install' ($cacheInstall.Exit -eq 0) $cacheInstall.Stderr
+    $cacheDir = Join-Path (Join-Path $env:LOCALAPPDATA 'loupe') 'cache'
+    New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+    $header = New-Object byte[] 100
+    [System.Text.Encoding]::ASCII.GetBytes("SQLite format 3`0").CopyTo($header, 0)
+    [System.Text.Encoding]::ASCII.GetBytes('LPIC').CopyTo($header, 68)
+    $cacheDb = Join-Path $cacheDir 'insights.sqlite3'
+    [System.IO.File]::WriteAllBytes($cacheDb, $header)
+    [System.IO.File]::WriteAllText("$cacheDb-wal", '')
+    [System.IO.File]::WriteAllText((Join-Path $cacheDir 'insights.owner'), "loupe insights cache v1`n")
+    $cacheLock = Join-Path $cacheDir 'insights.lock'
+    [System.IO.File]::WriteAllText($cacheLock, '')
+    $held = New-Object System.IO.FileStream($cacheLock, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    try {
+        $busy = Invoke-Installer 'cache' @('--uninstall')
+    } finally {
+        $held.Close()
+    }
+    Check 'cache in use is left' ((Test-Path -LiteralPath $cacheDb) -and $busy.Stderr.Contains('in use')) "stderr $($busy.Stderr)"
+    $cacheInstall = Invoke-Installer 'cache' @('--binary', $cacheBinary)
+    $idle = Invoke-Installer 'cache' @('--uninstall')
+    Check 'idle cache uninstall exit' ($idle.Exit -eq 0) "exit $($idle.Exit); stderr $($idle.Stderr)"
+    Check 'idle cache removed' (-not (Test-Path -LiteralPath $cacheDb) -and -not (Test-Path -LiteralPath "$cacheDb-wal") -and -not (Test-Path -LiteralPath (Join-Path $cacheDir 'insights.owner'))) (TreeText $cacheDir)
+    Check 'cache lock kept' (Test-Path -LiteralPath $cacheLock -PathType Leaf) 'insights.lock removed'
+
     # Foreign files and directories are refused, never overwritten.
     Set-CaseEnvironment 'foreign' | Out-Null
     $foreignBinary = Write-StandInBinary 'foreign'
