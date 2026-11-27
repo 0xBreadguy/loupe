@@ -84,9 +84,10 @@ node --test test/                                           # the bar widget
 
 A plain `cargo test` of the whole workspace also runs one test that reads `checks/generated/edge.json`. Run `checks/scripts/ci.sh` once, or `node --experimental-ffi --disable-warning=ExperimentalWarning checks/scripts/fixtures.ts` after `npm ci` in `oracle/`, to generate it.
 
-Two checks are not part of `ci.sh` because they need more than a build machine:
+These checks run separately from `ci.sh`:
 
 - `checks/scripts/window-parity.sh` runs both programs in a real terminal emulator inside an isolated desktop ([omabox](https://github.com/diogochaves/omabox)) and compares the windows pixel by pixel. Its header has the options.
+- `checks/scripts/windows-parity.sh` compares the Linux and Windows release builds on synthetic inputs in two time zones, including CLI bytes, exit codes and tmux frames. Set up the cross toolchain and headless Wine from `checks/windows/env.sh` first.
 - `checks/bench/` holds the measurement harnesses. Report a measurement as the median and range of at least five alternating trials, on built binaries that do not change during the run.
 
 The scale generator's legacy `--tier real` name selects a synthetic stress workload.
