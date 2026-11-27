@@ -12,7 +12,7 @@ pub struct InventoryInput<'a> {
     pub projects: &'a [Project<'a>],
     /// One record per local T3 thread, including settled threads.
     pub threads: &'a [Thread<'a>],
-    /// Claude's effective temp base, before the claude-<uid> component.
+    /// Claude's effective temp base, before the `claude-<uid>` (Unix) or `claude` (Windows) component.
     pub temp_dir: &'a Path,
     pub uid: u32,
 }
@@ -89,7 +89,7 @@ impl Usage {
             .saturating_add(self.other_bytes)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn add(&mut self, usage: Self) {
         self.worktree_bytes = self.worktree_bytes.saturating_add(usage.worktree_bytes);
         self.dependency_bytes = self.dependency_bytes.saturating_add(usage.dependency_bytes);
@@ -150,7 +150,7 @@ pub struct Cancelled;
 
 /// Uses allocated blocks, including directory metadata. Does no file-content I/O.
 /// Missing/partial data must be interpreted alongside the coverage fields.
-/// On platforms without the Linux metadata traversal, returns unavailable coverage.
+/// On platforms without a metadata traversal backend, returns unavailable coverage.
 pub fn inventory(
     input: &InventoryInput<'_>,
     cancelled: impl FnMut() -> bool,
@@ -158,7 +158,10 @@ pub fn inventory(
     #[cfg(target_os = "linux")]
     return linux::scan(input, cancelled);
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    return windows::scan(input, cancelled);
+
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = input;
         let mut cancelled = cancelled;
@@ -171,3 +174,6 @@ pub fn inventory(
 
 #[cfg(target_os = "linux")]
 mod linux;
+
+#[cfg(windows)]
+mod windows;
