@@ -70,15 +70,29 @@ curl -fLO "https://github.com/0xBreadguy/loupe/releases/download/v$v/$f.tar.gz" 
 
 Drop `--demo` to see your own agents.
 
+Windows (preview): download the zip for your machine, check it against
+`SHA256SUMS`, and run `install.ps1` from the unpacked folder. The steps are
+in [docs/install.md](docs/install.md#windows-preview).
+
 The Omarchy bar widget:
 
 ```sh
 omarchy plugin add https://github.com/0xBreadguy/loupe --enable
 ```
 
-Windows: download the zip for your machine, check it against `SHA256SUMS`, and
-run `install.ps1` from the unpacked folder. The steps are in
-[docs/install.md](docs/install.md#windows-preview).
+The widget runs the `loupe` command, so install that first with the Linux
+steps above. If you have Rust's `cargo`, the plugin folder can build it
+instead: `~/.config/omarchy/plugins/0xbreadguy.loupe/install.sh`. Until
+`loupe` is there, the widget shows an alert icon and says why. Either way it
+needs T3 Code's desktop app on the same machine, installs for your user only,
+and never touches your Omarchy config.
+
+To remove it all:
+
+```sh
+~/.config/omarchy/plugins/0xbreadguy.loupe/install.sh --uninstall
+omarchy plugin remove 0xbreadguy.loupe
+```
 
 Building from source, keeping the Mac build on your `PATH`, updating and
 removing are all in [docs/install.md](docs/install.md).
@@ -116,8 +130,9 @@ removing are all in [docs/install.md](docs/install.md).
   every step, every wait on you, every delegate, live.
 - **Open asks.** Each agent’s row counts requests you can answer and shows a
   separate estimate for questions in its messages.
-- **Storage on Linux.** Press `s` to see disk use by project and thread. The
-  dashboard warns when space is running low.
+- **Storage on Linux.** Press `s` to see disk use by project and thread, and
+  whether T3's own worktree cleanup is on. The dashboard warns when space is
+  running low.
 - **Telemetry check.** Press `e` in the dashboard, or run
   `loupe --telemetry-check`, to see what T3 Code sends (PostHog usage events,
   relay traces, custom OTLP exporters), whether your opt-outs are actually
@@ -133,7 +148,7 @@ removing are all in [docs/install.md](docs/install.md).
 - **A bar widget** on Omarchy: a count in the bar, and a card of who's doing
   what when you click it.
 
-![The Omarchy bar widget card, with demo data](docs/bar-widget.png)
+![The Omarchy bar widget card, with demo data](preview.png)
 
 ### More views
 

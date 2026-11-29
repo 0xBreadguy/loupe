@@ -25,7 +25,7 @@ use windows_sys::Win32::{
 
 /// Keep the chain alive for callers which subsequently launch by absolute name.
 /// With `pin`, deny concurrent write and delete opens and request descriptor access.
-pub(super) fn open_chain(path: &Path, read: bool, pin: bool) -> io::Result<Vec<File>> {
+pub(crate) fn open_chain(path: &Path, read: bool, pin: bool) -> io::Result<Vec<File>> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
     let mut components = path.components();
     let Some(Component::Prefix(prefix)) = components.next() else {
@@ -130,7 +130,7 @@ pub(super) fn open_chain(path: &Path, read: bool, pin: bool) -> io::Result<Vec<F
     Ok(chain)
 }
 
-pub(super) fn metadata(path: &Path) -> Option<std::fs::Metadata> {
+pub(crate) fn metadata(path: &Path) -> Option<std::fs::Metadata> {
     open_chain(path, false, false).ok()?.last()?.metadata().ok()
 }
 
