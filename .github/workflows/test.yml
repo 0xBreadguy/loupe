@@ -6,8 +6,9 @@ on:
   pull_request:
   # Started by hand: Actions tab, then "test", then "Run workflow", or
   #   gh workflow run test.yml --ref BRANCH
-  # That runs the two Linux jobs on any branch. The macOS and Windows jobs below run only
-  # when their box is ticked, until someone turns them on, and the Linux jobs can be left out:
+  # That runs the two Linux jobs on any branch. The Windows jobs also run on every push to
+  # main and every pull request; by hand they and the macOS job run only when their box is
+  # ticked, and the Linux jobs can be left out:
   #   gh workflow run test.yml --ref BRANCH -f linux=false -f macos=true
   # On a private repository GitHub bills a macOS minute as ten Linux minutes and a Windows
   # minute as two.
@@ -110,7 +111,7 @@ jobs:
         run: cargo test --release --locked --no-fail-fast
 
   portability-windows:
-    if: github.event_name == 'workflow_dispatch' && inputs.windows
+    if: github.event_name != 'workflow_dispatch' || inputs.windows
     runs-on: windows-latest
     # Compiling the release tests takes about 8 minutes on this runner (measured 2026-11-27).
     timeout-minutes: 40

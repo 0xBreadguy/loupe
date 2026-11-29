@@ -314,7 +314,12 @@ fn the_focus_watcher_starts_and_stops() {
 
 /// Windows of this process stand in for T3's: shown, renamed, activated and destroyed, the
 /// watcher follows them as the Linux test follows Hyprland's events.
+///
+/// Ignored by default: GitHub's hosted Windows runners have no signed-in desktop, and the
+/// window never reaches the foreground there. Run it on a Windows desktop with
+/// `cargo test -p loupe-core the_focus_watcher_follows_t3_windows -- --ignored`.
 #[test]
+#[ignore = "needs a signed-in Windows desktop; hosted runners never bring the window forward"]
 fn the_focus_watcher_follows_t3_windows() {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::{

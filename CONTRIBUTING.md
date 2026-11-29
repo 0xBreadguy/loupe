@@ -95,7 +95,7 @@ cargo test --release --locked --target x86_64-pc-windows-gnullvm -p loupe-core -
 $WINE "$CARGO_TARGET_DIR/x86_64-pc-windows-gnullvm/release/loupe-term.exe" --once --demo
 ```
 
-Use a separate target directory, wine prefix and temporary directory for each concurrent task. `env.sh` unsets the display variables and disables wine's graphics drivers; keep it that way. Wine is compatibility evidence, not real-Windows verification. Wine's console bridge also garbles VT output, so screen frames are checked on real Windows by `crates/term/tests/conpty.rs` (the Windows job in `test.yml`, started by hand with `-f windows=true`). Behavior that needs Windows Terminal, a Start-menu shortcut or an installed T3 Code has not run on a Windows desktop yet; say so when a change depends on it.
+Use a separate target directory, wine prefix and temporary directory for each concurrent task. `env.sh` unsets the display variables and disables wine's graphics drivers; keep it that way. Wine is compatibility evidence, not real-Windows verification. Wine's console bridge also garbles VT output, so screen frames are checked on real Windows by `crates/term/tests/conpty.rs` (the Windows job in `test.yml`, which runs on every pull request and on demand with `-f windows=true`). The focus-watcher test is ignored there because hosted runners have no signed-in desktop; run it with `-- --ignored` on a Windows desktop. Behavior that needs Windows Terminal, a Start-menu shortcut or an installed T3 Code has not run on a Windows desktop yet; say so when a change depends on it.
 
 These checks run separately from `ci.sh`:
 
