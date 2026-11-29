@@ -70,7 +70,10 @@ fn status_line_matches_frozen_oracle() {
                     std::fs::create_dir_all(&path).unwrap();
                 }
                 let path_text = path.to_str().unwrap();
-                let expected = expected.replace("{path}", path_text);
+                // The recording holds the path inside a JSON string, so it is substituted escaped:
+                // a Windows path's backslashes are `\\` in the line the program prints.
+                let escaped = serde_json::to_string(path_text).unwrap();
+                let expected = expected.replace("{path}", &escaped[1..escaped.len() - 1]);
                 let output = support::run(BINARY, &["--status", "--db", path_text], &home, &[]);
                 assert_eq!(output.status.code(), Some(0), "{label}: exit");
                 let actual = support::legacy_status(&line(&output));

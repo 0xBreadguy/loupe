@@ -106,6 +106,35 @@ fn substitute_bytes(bytes: &[u8], pairs: &[(String, String)]) -> Vec<u8> {
     pairs.iter().fold(bytes.to_vec(), |out, (from, to)| replace_bytes(&out, from.as_bytes(), to.as_bytes()))
 }
 
+/// Deliberate difference: on Windows the program joins the database path below a folder with
+/// `\`, the platform separator (Rust's `Path::join`), where the recording has `/`. Only a suffix
+/// right after a substituted folder changes; the usage text and `~/.t3` are the same everywhere.
+fn windows_separators(bytes: Vec<u8>, pairs: &[(String, String)]) -> Vec<u8> {
+    if !cfg!(windows) {
+        return bytes;
+    }
+    let mut out = bytes;
+    for (_, folder) in pairs {
+        for suffix in ["/.t3/userdata/statev2.sqlite", "/userdata/statev2.sqlite"] {
+            let from = format!("{folder}{suffix}");
+            let to = format!("{folder}{}", suffix.replace('/', "\\"));
+            out = replace_bytes(&out, from.as_bytes(), to.as_bytes());
+        }
+    }
+    out
+}
+
+/// The pairs with each path as it appears inside a JSON string (`--status` prints JSON).
+fn json_pairs(pairs: &[(String, String)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(token, path)| {
+            let quoted = serde_json::to_string(path).unwrap();
+            (token.clone(), quoted[1..quoted.len() - 1].to_string())
+        })
+        .collect()
+}
+
 fn after_first_line(bytes: &[u8]) -> &[u8] {
     match bytes.iter().position(|b| *b == b'\n') {
         Some(i) => &bytes[i + 1..],
@@ -156,6 +185,9 @@ fn command_line_matches_frozen_oracle() {
             .env("PATH", "/usr/bin:/bin")
             .env("LANG", "C.UTF-8")
             .env("HOME", &home)
+            // Windows finds the home folder through USERPROFILE, as Node's os.homedir() and so
+            // T3 do there; HOME is not read (platform::home_dir).
+            .env("USERPROFILE", &home)
             // The original's command line; the product's theme options are a deliberate addition.
             .env("LOUPE_NO_THEMES", "1")
             .envs(extra.iter().map(|(k, v)| (*k, *v)))
@@ -163,8 +195,11 @@ fn command_line_matches_frozen_oracle() {
             .unwrap_or_else(|e| panic!("{label}: run: {e}"));
         let expected = &case["expected"];
         let recorded_status = expected["status"].as_i64().unwrap();
-        let recorded_out = substitute_bytes(&unhex(expected["stdout"].as_str().unwrap()), &local);
+        let out_pairs = if args.iter().any(|a| *a == "--status") { json_pairs(&local) } else { local.clone() };
+        let recorded_out = substitute_bytes(&unhex(expected["stdout"].as_str().unwrap()), &out_pairs);
         let recorded_err = substitute_bytes(&unhex(expected["stderr"].as_str().unwrap()), &local);
+        // A path given with --db is printed as given; only a path the program joined changes.
+        let recorded_err = if args.iter().any(|a| *a == "--db") { recorded_err } else { windows_separators(recorded_err, &local) };
         let ignore_first = case["ignoreFirstStderrLine"].as_bool().unwrap();
         let actual_err = if ignore_first { after_first_line(&output.stderr) } else { output.stderr.as_slice() };
         let mut problems: Vec<String> = Vec::new();

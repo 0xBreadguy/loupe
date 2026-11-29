@@ -1446,24 +1446,17 @@ fn local_seconds(
     minute: i64,
     second: i64,
 ) -> Option<i64> {
-    #[cfg(unix)]
-    {
-        // SAFETY: an all-zero `tm` is a valid value; every field mktime reads is set below.
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        tm.tm_year = i32::try_from(year - 1900).ok()?;
-        tm.tm_mon = (month - 1) as i32;
-        tm.tm_mday = day as i32;
-        tm.tm_hour = hour as i32;
-        tm.tm_min = minute as i32;
-        tm.tm_sec = second as i32;
-        tm.tm_isdst = -1;
-        // SAFETY: `tm` is a live, initialized value; mktime normalizes it in place.
-        Some(i64::from(unsafe { libc::mktime(&mut tm) }))
-    }
-    #[cfg(not(unix))]
-    {
-        Some(civil_seconds(year, month, day, hour, minute, second))
-    }
+    crate::platform::local_to_epoch(year, month, day, hour, minute, second)
+}
+/// The home folder labels shorten to `~`: `HOME`, as the original reads `process.env.HOME`.
+/// Windows sets no `HOME` (Git Bash and MSYS do), and there an unset one would put `~` in front
+/// of every label (`"x".replace("", "~")`), so the profile folder stands in, the folder Linux's
+/// `HOME` names.
+fn label_home() -> Option<std::ffi::OsString> {
+    let home = std::env::var_os("HOME");
+    #[cfg(windows)]
+    let home = home.or_else(crate::platform::home_dir);
+    home
 }
 pub fn live(a: &Agent) -> bool {
     matches!(
@@ -2109,9 +2102,7 @@ impl State {
             headroom: Vec::new(),
             telemetry: None,
             telemetry_revision: 0,
-            home: std::env::var_os("HOME")
-                .map(|home| home.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            home: label_home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default(),
         };
         s.normalize();
         s.observe();

@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 
 //! One end-to-end Storage accounting contract, on a small made-up tree.
 //!
@@ -109,6 +109,11 @@ fn entries(view: &ViewInventory) -> impl Iterator<Item = &Entry> {
         .chain(view.settled_or_gone.iter())
 }
 
+#[cfg(target_os = "linux")]
+const CLAUDE_DIR: &str = "claude-42";
+#[cfg(windows)]
+const CLAUDE_DIR: &str = "claude";
+
 #[test]
 fn measured_rows_partition_into_named_and_other_bytes_once() {
     let tree = Tree::new();
@@ -128,7 +133,7 @@ fn measured_rows_partition_into_named_and_other_bytes_once() {
     tree.empty("worktrees/detached/.git");
     tree.file("checkout/repo/source", 8 * 1024);
 
-    let live_scratch_rel = format!("temp/claude-42/{}/{}", encoded(&live), LIVE);
+    let live_scratch_rel = format!("temp/{CLAUDE_DIR}/{}/{}", encoded(&live), LIVE);
     let live_scratch = tree.dir(&live_scratch_rel);
     tree.file(&format!("{live_scratch_rel}/scratchpad/notes"), 4 * 1024);
 
@@ -136,7 +141,7 @@ fn measured_rows_partition_into_named_and_other_bytes_once() {
     // under that namespace must become one row, not two.
     let gone_worktree = managed.join("repo/cleanup-0123456789abcdef");
     assert!(!gone_worktree.exists());
-    let gone_namespace = format!("temp/claude-42/{}", encoded(&gone_worktree));
+    let gone_namespace = format!("temp/{CLAUDE_DIR}/{}", encoded(&gone_worktree));
     let gone_a_rel = format!("{gone_namespace}/{GONE_A}");
     let gone_b_rel = format!("{gone_namespace}/{GONE_B}");
     let gone_a = tree.dir(&gone_a_rel);
@@ -146,7 +151,7 @@ fn measured_rows_partition_into_named_and_other_bytes_once() {
 
     // Scratch on the project checkout is not evidence that a thread is gone.
     let project_scratch_rel = format!(
-        "temp/claude-42/{}/{}",
+        "temp/{CLAUDE_DIR}/{}/{}",
         encoded(&project_root),
         PROJECT_SCRATCH
     );
@@ -158,20 +163,20 @@ fn measured_rows_partition_into_named_and_other_bytes_once() {
 
     // An absolute path outside the managed root is unrelated.
     let unrelated_cwd = tree.0.join("elsewhere/project");
-    let unrelated_rel = format!("temp/claude-42/{}/{}", encoded(&unrelated_cwd), UNRELATED);
+    let unrelated_rel = format!("temp/{CLAUDE_DIR}/{}/{}", encoded(&unrelated_cwd), UNRELATED);
     let unrelated = tree.dir(&unrelated_rel);
     tree.file(&format!("{unrelated_rel}/scratchpad/notes"), 40 * 1024);
 
     // A sibling that only shares the managed root's encoded prefix is a look-alike,
     // not a namespace under the root.
     let lookalike_cwd = PathBuf::from(format!("{}-archive/project", managed.display()));
-    let lookalike_rel = format!("temp/claude-42/{}/{}", encoded(&lookalike_cwd), LOOKALIKE);
+    let lookalike_rel = format!("temp/{CLAUDE_DIR}/{}/{}", encoded(&lookalike_cwd), LOOKALIKE);
     let lookalike = tree.dir(&lookalike_rel);
     tree.file(&format!("{lookalike_rel}/scratchpad/notes"), 28 * 1024);
 
     // Under the managed root, but without Claude's task/scratchpad evidence.
     let no_marker_cwd = managed.join("repo/cleanup-fedcba9876543210");
-    let no_marker_rel = format!("temp/claude-42/{}/{}", encoded(&no_marker_cwd), NO_MARKER);
+    let no_marker_rel = format!("temp/{CLAUDE_DIR}/{}/{}", encoded(&no_marker_cwd), NO_MARKER);
     let no_marker = tree.dir(&no_marker_rel);
     tree.file(&format!("{no_marker_rel}/notes"), 20 * 1024);
 

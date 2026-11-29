@@ -11,19 +11,19 @@ pub struct Colors {
 }
 impl Default for Colors {
     fn default() -> Self {
-        Self::from_env(|_| None)
+        Self::from_env(cfg!(windows), |_| None)
     }
 }
 impl Colors {
     pub fn from_process() -> Self {
-        Self::from_env(|k| std::env::var(k).ok())
+        Self::from_env(cfg!(windows), |k| std::env::var(k).ok())
     }
-    pub(crate) fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
+    pub(crate) fn from_env(console_truecolor: bool, get: impl Fn(&str) -> Option<String>) -> Self {
         let term = get("TERM").unwrap_or_default();
         let remote = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MOSH_CONNECTION"]
             .iter()
             .any(|k| get(k).is_some());
-        let rgb = cfg!(windows)
+        let rgb = console_truecolor
             || matches!(get("COLORTERM").as_deref(), Some("truecolor" | "24bit"))
             || (!remote && get("WT_SESSION").is_some());
         Self {
@@ -227,7 +227,7 @@ mod tests {
     }
     #[test]
     fn capability_rules_and_palette_ties() {
-        let mut c = Colors::from_env(|k| (k == "TERM").then(|| "XTERM-256color".into()));
+        let mut c = Colors::from_env(false, |k| (k == "TERM").then(|| "XTERM-256color".into()));
         assert!(c.indexed());
         assert_eq!(c.nearest(0), 0); // also slot 16: lowest index wins
         assert_eq!(c.nearest(0xff0000), 9); // also slot 196
@@ -237,7 +237,7 @@ mod tests {
         assert!(!c.version("Alacritty 0.17.0"));
         assert!(c.version("kitty(0.49.2)"));
         assert!(!c.indexed());
-        let mut c = Colors::from_env(|k| (k == "TERM").then(|| "screen-256color".into()));
+        let mut c = Colors::from_env(false, |k| (k == "TERM").then(|| "screen-256color".into()));
         assert!(!c.truecolor());
         assert!(!c.version("foot(1.28.0)"));
         assert!(c.indexed());

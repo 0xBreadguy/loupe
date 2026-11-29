@@ -3,6 +3,8 @@ use std::path::Path;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(windows)]
+mod windows;
 
 /// A volume's capacity and space available to the calling user, in bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,7 +109,16 @@ pub fn sample<'a>(
     linux::sample(managed, recorded, temporary)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub fn sample<'a>(
+    managed: &'a Path,
+    recorded: impl IntoIterator<Item = &'a Path>,
+    temporary: &Path,
+) -> Vec<WarningVolume> {
+    windows::sample(managed, recorded, temporary)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn sample<'a>(
     _managed: &'a Path,
     _recorded: impl IntoIterator<Item = &'a Path>,

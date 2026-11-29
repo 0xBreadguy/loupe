@@ -9,7 +9,7 @@
 # Loupe
 
 [![test](https://github.com/0xBreadguy/loupe/actions/workflows/test.yml/badge.svg)](https://github.com/0xBreadguy/loupe/actions/workflows/test.yml)
-[![Release 1.8.0](https://img.shields.io/badge/release-1.8.0-2ea44f)](https://github.com/0xBreadguy/loupe/releases/latest)
+[![Release 1.9.0](https://img.shields.io/badge/release-1.9.0-2ea44f)](https://github.com/0xBreadguy/loupe/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-2024%20edition-b7410e?logo=rust&logoColor=white)
 ![Omarchy bar widget](https://img.shields.io/badge/Omarchy-bar%20widget-5c6b73)
@@ -30,7 +30,7 @@ bar.
 | --- | --- |
 | **Linux**, x86-64 and ARM | Supported. Linux archives are built on Ubuntu 22.04. See `BUILD-INFO` for the required glibc version. |
 | **macOS** 11 or later, Apple silicon and Intel | Preview. It runs, but there's no installer or menu bar item yet |
-| **Windows** | Not supported |
+| **Windows** 10 or 11, x86-64 and ARM | Preview. Everything the Linux build does, with a PowerShell installer. Tested on GitHub's Windows runners, not on a Windows desktop yet |
 | **Bar widget** | Omarchy only |
 | **Terminals** | Anything with 256 colors or better. Checked in foot, kitty, Alacritty, Ghostty, WezTerm, VTE terminals and tmux |
 | **T3 Code** | The desktop app, on the same machine |
@@ -40,7 +40,7 @@ bar.
 Linux:
 
 ```sh
-v=1.8.0 t=$(uname -m)-unknown-linux-gnu
+v=1.9.0 t=$(uname -m)-unknown-linux-gnu
 curl -fLO "https://github.com/0xBreadguy/loupe/releases/download/v$v/loupe-$v-$t.tar.gz" &&
   curl -fLO "https://github.com/0xBreadguy/loupe/releases/download/v$v/SHA256SUMS" &&
   sha256sum -c --ignore-missing SHA256SUMS &&
@@ -60,7 +60,7 @@ on made-up agents first.
 macOS:
 
 ```sh
-v=1.8.0 f=loupe-$v-universal-apple-darwin
+v=1.9.0 f=loupe-$v-universal-apple-darwin
 curl -fLO "https://github.com/0xBreadguy/loupe/releases/download/v$v/$f.tar.gz" &&
   curl -fLO "https://github.com/0xBreadguy/loupe/releases/download/v$v/SHA256SUMS" &&
   shasum -a 256 -c --ignore-missing SHA256SUMS &&
@@ -69,6 +69,10 @@ curl -fLO "https://github.com/0xBreadguy/loupe/releases/download/v$v/$f.tar.gz" 
 ```
 
 Drop `--demo` to see your own agents.
+
+Windows (preview): download the zip for your machine, check it against
+`SHA256SUMS`, and run `install.ps1` from the unpacked folder. The steps are
+in [docs/install.md](docs/install.md#windows-preview).
 
 The Omarchy bar widget:
 
@@ -90,8 +94,8 @@ To remove it all:
 omarchy plugin remove 0xbreadguy.loupe
 ```
 
-Building from source, keeping the Mac build on your `PATH` and updating are
-in [docs/install.md](docs/install.md).
+Building from source, keeping the Mac build on your `PATH`, updating and
+removing are all in [docs/install.md](docs/install.md).
 
 ## What you get
 

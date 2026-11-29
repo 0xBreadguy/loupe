@@ -31,7 +31,7 @@ writes to it, and it makes no network connections.
   whole snapshot. The widget uses `waiting` for the number of agents that
   need you. Its list shows at most eight agents. Recap counts recorded asks
   that held up an agent during the period and measures the time spent waiting.
-- **Storage on Linux:** the dashboard checks the space available on the
+- **Storage on Linux and Windows:** the dashboard checks the space available on the
   managed worktree folder, each distinct device reached by a local worktree,
   and the effective temporary folder on every refresh. A memory-backed temp
   volume is identified as such. The Storage view measures allocated blocks
@@ -62,7 +62,11 @@ writes to it, and it makes no network connections.
   check. Merged and unchanged are not estimated: T3 checks the pull request
   and asks git. Loupe never runs git and never
   changes the settings. The demo uses example folder sizes. An explicit
-  `--db` skips filesystem measurements. Disk measurements are Linux-only.
+  `--db` skips filesystem measurements. On Windows it reads the same facts
+  through file handles opened for attributes only, never follows symbolic links
+  or junctions, never opens a OneDrive placeholder (so nothing downloads), looks
+  for Claude scratch in `%TEMP%\claude`, and treats a RAM disk as memory-backed
+  temporary space. macOS has no disk measurements yet.
 - **Reading everything, on several connections:** `--once`, `--status` and
   the dashboard's initial read scan every table they use once. That read runs on
   up to three read-only connections at the same time. Before any of them
@@ -131,7 +135,10 @@ writes to it, and it makes no network connections.
   data used to verify entries. Raw thread and run IDs, tool names, command
   lines and message bodies stay out of the cache. Cache reuse requires
   Linux with the source on a supported local filesystem (ext, Btrfs, XFS
-  or tmpfs). Otherwise the reports read directly from T3.
+  or tmpfs), or Windows with the source on a local NTFS or ReFS volume.
+  Otherwise the reports read directly from T3. On Windows the store is
+  `%LOCALAPPDATA%\loupe\cache\insights.sqlite3`, created readable by your
+  account only.
   The default is off. `LOUPE_NO_CACHE=1` takes precedence, even when
   the cache is enabled. Demo reports use no cache. `LOUPE_CACHE_STATS=1`
   prints hit and write counts or a cache-unused diagnostic on standard error.
@@ -150,7 +157,11 @@ writes to it, and it makes no network connections.
   reuses unchanged items and skips rereading a finished task while the
   database's change counter stays the same.
 - **Telemetry Check:** `e` and `--telemetry-check` inspect local configuration
-  files only, make no network connections, and change nothing. On Linux and
+  files only, make no network connections, and change nothing. On Windows it
+  reads the same T3 files, T3's managed policy file
+  (`C:\Program Files\T3Code\policy.json`) and policy registry key
+  (`HKLM\SOFTWARE\Policies\T3Tools\T3Code`, read-only), and the hosts file;
+  the Linux desktop and shell files below don't apply there. On Linux and
   macOS it reads T3's `userdata/server-runtime.json` (PID, start time, server
   version, launch mode, loaded policy metadata), `userdata/settings.json`
   (`agentFeedback`, `enableProviderUpdateChecks`, `shareUsageData`),
@@ -169,7 +180,8 @@ writes to it, and it makes no network connections.
   values. It calls `symlink_metadata()` only on
   `userdata/anonymous-id` (and on macOS `/Library/Managed Preferences/com.t3tools.t3code.plist`)
   to check existence and modification date without opening them, and checks PID liveness/ancestry with
-  `kill(pid, 0)` and `/proc/<pid>/stat` on Linux. It never opens
+  `kill(pid, 0)` and `/proc/<pid>/stat` on Linux, or the process list on
+  Windows. It never opens
   `userdata/secrets/`, `~/.codex/auth.json`, `~/.claude.json`,
   `/proc/*/environ`, `/proc/*/cmdline`, `OTEL_EXPORTER_OTLP_HEADERS`, or
   `statev2.sqlite`. In the live dashboard a background watcher polls file
@@ -177,9 +189,12 @@ writes to it, and it makes no network connections.
   or you press `r`.
 - **Following T3:** under Hyprland it listens on Hyprland's event socket for
   the T3 Code window's title, which T3 sets to `project / thread`. It queries
-  the window list when connecting and keeps only T3 windows' titles.
+  the window list when connecting and keeps only T3 windows' titles. On
+  Windows it follows the same title through the desktop's window events, and
+  reads no other program's window titles.
 - **Opening and handing off to T3 Code:** `Enter` passes a `t3code://threads/…`
-  link to `xdg-open` on Linux or `open` on macOS (disabled when viewing an
+  link to `xdg-open` on Linux, `open` on macOS or the shell's URL handler on
+  Windows (disabled when viewing an
   explicit `--db`). Local links use the environment ID T3 keeps beside the
   database; remote links use the recorded destination. Pressing `f` in
   Telemetry, Storage, Trace or Insights (Tools and Recap) opens an exact
@@ -217,6 +232,9 @@ writes to it, and it makes no network connections.
   every two seconds. It rereads after a change and at least every 30 seconds (so the failed-call
   count ages out) and prints only when the status changes. If that process
   can't start or stops, the widget tries again every 15 seconds.
+- **The window on Windows:** `install.ps1`'s launcher opens the dashboard in
+  Windows Terminal (a second launch reuses the same named window), or in a new
+  console window when Windows Terminal isn't installed.
 - **The window:** The Linux installer's launcher handles `--window` and
   opens the dashboard with the app ID `TUI.loupe` by default. With
   `hyprctl` and `jq` under Hyprland, it can focus a matching window first.
@@ -240,7 +258,8 @@ read `◌` as "take a look", not "broken".
 ## Requirements and compatibility
 
 - Linux, on x86-64 or ARM. Each Linux archive lists its required glibc version in
-  `BUILD-INFO`. SQLite is compiled in. The macOS preview needs
+  `BUILD-INFO`. SQLite is compiled in. The Windows preview needs Windows 10
+  or 11, on x86-64 or ARM. The macOS preview needs
   macOS 11 or later, on Apple silicon or Intel. Building it yourself needs a
   Rust toolchain (developed with Rust 1.99, released with 1.100).
 - T3 Code's desktop app with its v2 local database. This is an unofficial
@@ -248,8 +267,12 @@ read `◌` as "take a look", not "broken".
   title format. Built against T3 Code Nightly, November 2026.
 - A terminal with full color or 256 colors. It has been checked against the
   original, pixel for pixel, in foot, kitty, Alacritty, Ghostty, WezTerm and a
-  VTE terminal, and inside tmux. Other terminals and real SSH sessions should
-  work and haven't been tried yet.
+  VTE terminal, and inside tmux. On Windows, frames drawn through the console
+  (ConPTY, which Windows Terminal uses) match Linux cell for cell in the tests.
+  Other terminals and real SSH sessions should work and haven't been tried yet.
+- Times follow your system time zone. On Windows, `TZ` set to a tz database
+  name (such as `Europe/Berlin`) takes precedence, as it does on Linux; POSIX
+  rule strings like `CET-1CEST` aren't read there.
 - Optional: Omarchy for the bar widget, its usage records and the live theme
   (the built-in themes work anywhere);
   Hyprland to follow the open T3 thread and to focus an open dashboard; foot,

@@ -14,9 +14,12 @@ frame-stream = ["loupe-core/frame-stream"]
 [dependencies]
 loupe-core = { path = "../core" }
 
-# Every operating-system call is in `src/platform`. Unix uses libc; the Windows stubs use std only.
+# Every operating-system call is in `src/platform`. Unix uses libc and Windows uses windows-sys.
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [dev-dependencies]
 # flate2 reads the recorded fixtures (tests/golden_terminal.rs), as it does for the core's golden tests.

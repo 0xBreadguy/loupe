@@ -63,14 +63,14 @@ fn owned_input_uses_local_thread_identity_and_only_explicit_worktrees() {
     assert!(input.threads["child"].settled);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
-fn default_roots_follow_t3_home_and_unix_temp_rules() {
+fn default_roots_follow_t3_home_and_platform_temp_rules() {
     let scratch = std::env::temp_dir();
     let data = scratch.join(".t3");
-    let db = data.join("userdata/statev2.sqlite");
+    let db = data.join("userdata").join("statev2.sqlite");
     let temp = scratch.join("temps");
-    let source = linux_source(
+    let source = disk_source(
         &db,
         None,
         Some(scratch.as_os_str()),
@@ -87,9 +87,9 @@ fn default_roots_follow_t3_home_and_unix_temp_rules() {
         })
     );
 
-    let db = Path::new("custom/userdata/statev2.sqlite");
-    let source = linux_source(
-        db,
+    let db = Path::new("custom").join("userdata").join("statev2.sqlite");
+    let source = disk_source(
+        &db,
         Some(OsStr::new("custom")),
         Some(scratch.as_os_str()),
         Some(&scratch),
@@ -99,13 +99,13 @@ fn default_roots_follow_t3_home_and_unix_temp_rules() {
     assert_eq!(
         source,
         StorageSource::Disk(ScanRoots {
-            worktrees: scratch.join("custom/worktrees"),
+            worktrees: scratch.join("custom").join("worktrees"),
             temp: temp.clone(),
             uid: 42
         })
     );
-    let mismatched = linux_source(
-        db,
+    let mismatched = disk_source(
+        &db,
         Some(OsStr::new("other")),
         Some(scratch.as_os_str()),
         Some(&scratch),
@@ -113,22 +113,51 @@ fn default_roots_follow_t3_home_and_unix_temp_rules() {
         42,
     );
     assert_eq!(mismatched, StorageSource::Unavailable);
-    assert_eq!(
-        unix_temp_dir([Some(temp.as_os_str()), Some(scratch.as_os_str()), None]),
-        temp
-    );
-    assert_eq!(
-        unix_temp_dir([
-            Some(OsStr::new("")),
-            Some(temp.as_os_str()),
-            Some(scratch.as_os_str())
-        ]),
-        temp
-    );
-    assert_eq!(unix_temp_dir([None, None, Some(temp.as_os_str())]), temp);
+
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            unix_temp_dir([Some(temp.as_os_str()), Some(scratch.as_os_str()), None]),
+            temp
+        );
+        assert_eq!(
+            unix_temp_dir([
+                Some(OsStr::new("")),
+                Some(temp.as_os_str()),
+                Some(scratch.as_os_str())
+            ]),
+            temp
+        );
+        assert_eq!(unix_temp_dir([None, None, Some(temp.as_os_str())]), temp);
+    }
+
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            windows_temp_dir([Some(temp.as_os_str()), Some(scratch.as_os_str()), None, None]),
+            temp
+        );
+        assert_eq!(
+            windows_temp_dir([
+                Some(OsStr::new("")),
+                Some(temp.as_os_str()),
+                Some(scratch.as_os_str()),
+                None
+            ]),
+            temp
+        );
+        assert_eq!(
+            windows_temp_dir([None, None, Some(scratch.as_os_str()), None]),
+            scratch.join("temp")
+        );
+        assert_eq!(
+            windows_temp_dir([None, None, Some(OsStr::new("")), Some(scratch.as_os_str())]),
+            scratch.join("temp")
+        );
+    }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn explicit_db_needs_opt_in_to_scan_even_with_a_managed_looking_layout() {
     struct Scratch(PathBuf);
@@ -139,6 +168,7 @@ fn explicit_db_needs_opt_in_to_scan_even_with_a_managed_looking_layout() {
     }
     let scratch =
         Scratch(std::env::temp_dir().join(format!("storage-adapter-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&scratch.0);
     std::fs::create_dir(&scratch.0).unwrap();
     let worktrees = scratch.0.join("worktrees");
     let checkout = worktrees.join("checkout");
@@ -146,7 +176,11 @@ fn explicit_db_needs_opt_in_to_scan_even_with_a_managed_looking_layout() {
     // area. The fallback cwd must never make that checkout eligible for a scan.
     let project = worktrees.join("project");
     let temp = scratch.0.join("temp");
-    for dir in [&checkout, &project, &temp.join("claude-42")] {
+    #[cfg(target_os = "linux")]
+    let claude = temp.join("claude-42");
+    #[cfg(windows)]
+    let claude = temp.join("claude");
+    for dir in [&checkout, &project, &claude] {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join(".git"), "synthetic").unwrap();
     }
@@ -399,4 +433,249 @@ fn dropping_worker_cancels_without_waiting_for_the_active_scan() {
         stopped.recv_timeout(WAIT),
         Err(mpsc::RecvTimeoutError::Disconnected)
     );
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn storage_screen_renders_demo_and_synthetic_database_inventory() {
+    use loupe_core::{
+        headroom,
+        model::State,
+        source,
+        storage_view::{
+            StorageView, adapter,
+            data::{Inventory as ViewInventory, Scan, ThreadState, VolumePath},
+        },
+        terminal::Palette,
+    };
+    use rusqlite::Connection;
+    use serde_json::json;
+
+    // 1. Demo mode end-to-end: StorageSource::Demo -> worker -> StorageView render.
+    let now = 1_794_484_800_000.;
+    let demo_snap = loupe_core::demo::snapshot(now, now).unwrap();
+    let demo_source = StorageSource::for_database(&Database::Demo);
+    let demo_input = demo_source.input(&demo_snap);
+    let (wake_tx, wake_rx) = mpsc::channel();
+    let mut worker = StorageWorker::new(move || {
+        let _ = wake_tx.send(());
+    })
+    .unwrap();
+    worker.request(demo_input.clone());
+    wake_rx.recv_timeout(WAIT).unwrap();
+    assert!(worker.poll());
+    let ScanState::Ready(demo_inv) = worker.state() else {
+        panic!("demo inventory not ready");
+    };
+    assert_eq!(demo_inv.worktrees, Coverage::Complete);
+    assert_eq!(demo_inv.claude, Coverage::Complete);
+    let demo_projects: Vec<_> = demo_input
+        .projects
+        .iter()
+        .map(|(id, p)| adapter::ProjectMetadata {
+            id,
+            title: &p.title,
+        })
+        .collect();
+    let demo_threads: Vec<_> = demo_input
+        .threads
+        .iter()
+        .map(|(id, t)| adapter::ThreadMetadata {
+            id,
+            title: &t.title,
+            state: if t.settled {
+                ThreadState::Settled
+            } else {
+                ThreadState::Quiet
+            },
+            age: None,
+        })
+        .collect();
+    let demo_display = adapter::convert(
+        demo_inv,
+        &demo_projects,
+        &demo_threads,
+        vec![VolumePath {
+            label: "sample".into(),
+            volume: Some(headroom::Volume {
+                device: 0,
+                available_bytes: 120_000_000_000,
+                total_bytes: 500_000_000_000,
+                is_tmpfs: Some(false),
+            }),
+        }],
+        None,
+        Scan::Finished {
+            folders: demo_inv.folders.len(),
+            incomplete: 0,
+            elapsed: None,
+            finished_at: None,
+        },
+    );
+    let demo_state = State::new(demo_snap);
+    let mut view = StorageView::default();
+    let demo_canvas = view.render(&demo_display, &demo_state, 100, 30, &Palette::fallback());
+    let demo_rows: Vec<String> = (0..30).map(|y| demo_canvas.row_text(y)).collect();
+    let demo_text = demo_rows.join("\n");
+    assert!(demo_text.contains("VOLUMES"), "{demo_text}");
+    assert!(demo_text.contains("demo data"), "{demo_text}");
+    assert!(demo_text.contains("free of"), "{demo_text}");
+    assert!(demo_text.contains("BY PROJECT"), "{demo_text}");
+
+    // 2. Synthetic T3 SQLite database + real scratch filesystem tree.
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch = Scratch(
+        std::env::temp_dir().join(format!("loupe-storage-screen-{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&scratch.0);
+    let t3_home = scratch.0.join("t3home");
+    let userdata = t3_home.join("userdata");
+    let worktrees = t3_home.join("worktrees");
+    let project_root = scratch.0.join("checkout").join("demo-repo");
+    let active_wt = worktrees.join("demo-repo").join("feat-active");
+    let target_dir = active_wt.join("target");
+    let temp = scratch.0.join("temp");
+    #[cfg(target_os = "linux")]
+    let claude_dir = temp.join("claude-42");
+    #[cfg(windows)]
+    let claude_dir = temp.join("claude");
+    let encoded_active: String = active_wt
+        .to_str()
+        .unwrap()
+        .encode_utf16()
+        .map(|u| match u {
+            48..=57 | 65..=90 | 97..=122 => char::from_u32(u32::from(u)).unwrap(),
+            _ => '-',
+        })
+        .collect();
+    let session_dir = claude_dir
+        .join(&encoded_active)
+        .join("11111111-1111-4111-8111-111111111111")
+        .join("scratchpad");
+    for dir in [&userdata, &project_root, &target_dir, &session_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(active_wt.join("main.rs"), vec![b'a'; 16 * 1024]).unwrap();
+    std::fs::write(target_dir.join("build.bin"), vec![b'b'; 64 * 1024]).unwrap();
+    std::fs::write(session_dir.join("notes.txt"), vec![b'c'; 8 * 1024]).unwrap();
+
+    let db_path = userdata.join("statev2.sqlite");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(include_str!("../../../../checks/fixtures/t3-schema.sql"))
+        .unwrap();
+    conn.execute(
+        "INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at) VALUES('proj-1','Demo Repo',?,'[]','','')",
+        [project_root.to_str().unwrap()],
+    )
+    .unwrap();
+    let payload = json!({
+        "id": "thread-1",
+        "projectId": "proj-1",
+        "title": "Build storage port",
+        "worktreePath": active_wt.to_str().unwrap(),
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json) VALUES('thread-1','proj-1','Build storage port','claude','full-access','default','','',?)",
+        [payload],
+    )
+    .unwrap();
+    drop(conn);
+
+    let snap = source::snapshot(&db_path, now).unwrap();
+    let disk = disk_source(
+        &db_path,
+        Some(t3_home.as_os_str()),
+        Some(scratch.0.as_os_str()),
+        Some(&scratch.0),
+        temp.clone(),
+        42,
+    );
+    let StorageSource::Disk(ref roots) = disk else {
+        panic!("expected Disk source, got {disk:?}");
+    };
+    let volumes = headroom::sample(
+        &roots.worktrees,
+        [active_wt.as_path()],
+        &roots.temp,
+    );
+    assert!(!volumes.is_empty(), "headroom::sample must return local volume");
+    assert!(volumes[0].volume.total_bytes > 0);
+
+    let live_input = disk.input(&snap);
+    worker.rescan(live_input.clone());
+    wake_rx.recv_timeout(WAIT).unwrap();
+    assert!(worker.poll());
+    let ScanState::Ready(live_inv) = worker.state() else {
+        panic!("live inventory not ready");
+    };
+    assert_eq!(live_inv.worktrees, Coverage::Complete);
+    assert_eq!(live_inv.claude, Coverage::Complete);
+    assert!(live_inv.threads["thread-1"].worktree_bytes >= 80 * 1024);
+    assert!(live_inv.threads["thread-1"].dependency_bytes >= 64 * 1024);
+    assert!(live_inv.threads["thread-1"].scratch_bytes >= 8 * 1024);
+
+    let live_projects: Vec<_> = live_input
+        .projects
+        .iter()
+        .map(|(id, p)| adapter::ProjectMetadata {
+            id,
+            title: &p.title,
+        })
+        .collect();
+    let live_threads: Vec<_> = live_input
+        .threads
+        .iter()
+        .map(|(id, t)| adapter::ThreadMetadata {
+            id,
+            title: &t.title,
+            state: ThreadState::Quiet,
+            age: None,
+        })
+        .collect();
+    let worktree_volumes: Vec<_> = volumes
+        .iter()
+        .filter(|v| v.worktrees)
+        .map(|v| VolumePath {
+            label: v.worktree_mount.clone(),
+            volume: Some(v.volume.clone()),
+        })
+        .collect();
+    let temp_volume = volumes.iter().find(|v| v.temporary).map(|v| VolumePath {
+        label: v.temp_mount.clone(),
+        volume: Some(v.volume.clone()),
+    });
+    let live_display: ViewInventory = adapter::convert(
+        live_inv,
+        &live_projects,
+        &live_threads,
+        worktree_volumes,
+        temp_volume,
+        Scan::Finished {
+            folders: live_inv.folders.len(),
+            incomplete: 0,
+            elapsed: None,
+            finished_at: None,
+        },
+    );
+    let mut live_state = State::new(snap);
+    live_state.demo = false;
+    live_state.headroom = volumes;
+    let mut live_view = StorageView::default();
+    let live_canvas = live_view.render(&live_display, &live_state, 120, 32, &Palette::fallback());
+    let live_text = (0..32)
+        .map(|y| live_canvas.row_text(y))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(live_text.contains("VOLUMES"), "{live_text}");
+    assert!(live_text.contains("worktrees + temp"), "{live_text}");
+    assert!(live_text.contains("free of"), "{live_text}");
+    assert!(live_text.contains("Demo Repo"), "{live_text}");
+    assert!(live_text.contains("Build storage port"), "{live_text}");
+    assert!(!live_text.contains("Headroom unavailable"), "{live_text}");
 }

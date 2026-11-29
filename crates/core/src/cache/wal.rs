@@ -4,16 +4,16 @@ use super::PinnedGeneration;
 use rusqlite::Connection;
 use std::collections::HashSet;
 
-#[cfg(target_os = "linux")]
-pub(super) use linux::WalView;
+#[cfg(any(target_os = "linux", windows))]
+pub(super) use native::WalView;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(super) struct WalView<'db>(
     std::marker::PhantomData<&'db Connection>,
     std::convert::Infallible,
 );
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 impl<'db> WalView<'db> {
     pub(super) fn open(_db: &'db Connection, _generation: &PinnedGeneration) -> Option<Self> {
         None
@@ -44,13 +44,14 @@ impl<'db> WalView<'db> {
     }
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(any(target_os = "linux", windows))]
+mod native {
     use super::{Connection, HashSet, PinnedGeneration};
-    use crate::cache::{FileStamp, Key, digest, handle_matches, wal_header};
+    use crate::cache::{FileStamp, Key, digest, handle_matches, sys, wal_header};
     use rusqlite::ffi;
     use std::collections::HashMap;
-    use std::ffi::{CStr, c_void};
+    use std::ffi::{CStr, c_int, c_void};
+    #[cfg(target_os = "linux")]
     use std::mem::MaybeUninit;
     use std::path::Path;
     use std::ptr::{NonNull, null_mut};
@@ -58,7 +59,8 @@ mod linux {
     /// The bundled SQLite whose layouts this module was checked against: 3.54.1. A new
     /// build stays off this path until its wal.c (WalIndexHdr, WalCkptInfo, the hash
     /// tables, frame headers, read-lock slots) and os_unix.c shared-memory code are
-    /// compared with the previous one.
+    /// compared with the previous one. On Windows the same holds for os_win.c's
+    /// winShmMap, winOpenSharedMemory, winHandleOpen and winFileControl.
     const SOURCE_ID: &CStr =
         c"2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76";
     const REGION_BYTES: usize = 32768;
@@ -70,6 +72,11 @@ mod linux {
     const MAX_FRAMES: u32 = 1_000_000;
     const MAX_PAGE: u32 = 0xffff_fffe;
     const WAL_FORMAT: u32 = 3_007_000;
+    /// The VFS this module was checked against, as SQLite names it.
+    #[cfg(target_os = "linux")]
+    const VFS: &CStr = c"unix";
+    #[cfg(windows)]
+    const VFS: &CStr = c"win32";
 
     /// The caller keeps the same transaction pinned and revalidates its source proof
     /// before accepting or persisting cache results.
@@ -129,10 +136,10 @@ mod linux {
             }
     }
 
-    fn builtin_unix(db: &Connection) -> bool {
+    fn builtin_vfs(db: &Connection) -> bool {
         let mut vfs = null_mut::<ffi::sqlite3_vfs>();
         // SAFETY: The source ID is a static C string. VFS_POINTER writes the supplied
-        // pointer slot. The expected VFS is the bundled Unix VFS registered by SQLite.
+        // pointer slot. The expected VFS is the bundled Unix (or Windows) VFS registered by SQLite.
         unsafe {
             CStr::from_ptr(ffi::sqlite3_sourceid()) == SOURCE_ID
                 && ffi::sqlite3_file_control(
@@ -142,7 +149,7 @@ mod linux {
                     (&mut vfs as *mut *mut ffi::sqlite3_vfs).cast(),
                 ) == ffi::SQLITE_OK
                 && !vfs.is_null()
-                && vfs == ffi::sqlite3_vfs_find(c"unix".as_ptr())
+                && vfs == ffi::sqlite3_vfs_find(VFS.as_ptr())
         }
     }
 
@@ -153,7 +160,7 @@ mod linux {
     }
 
     impl<'db> VfsFile<'db> {
-        fn get(db: &'db Connection, op: libc::c_int) -> Option<Self> {
+        fn get(db: &'db Connection, op: c_int) -> Option<Self> {
             if !read_transaction(db) {
                 return None;
             }
@@ -185,7 +192,7 @@ mod linux {
         }
 
         fn read(&self, size: u64, offset: u64, out: &mut [u8]) -> Option<()> {
-            let len = libc::c_int::try_from(out.len()).ok()?;
+            let len = c_int::try_from(out.len()).ok()?;
             if len <= 0 || offset.checked_add(len as u64)? > size {
                 return None;
             }
@@ -198,7 +205,7 @@ mod linux {
                 .then_some(())
         }
 
-        fn region(&self, index: libc::c_int) -> Option<NonNull<c_void>> {
+        fn region(&self, index: c_int) -> Option<NonNull<c_void>> {
             if self.methods.iVersion < 2 {
                 return None;
             }
@@ -248,18 +255,8 @@ mod linux {
         if offset.checked_add(out.len())? > REGION_BYTES {
             return None;
         }
-        let destination = libc::iovec {
-            iov_base: out.as_mut_ptr().cast(),
-            iov_len: out.len(),
-        };
-        let source = libc::iovec {
-            iov_base: region.as_ptr().wrapping_add(offset),
-            iov_len: out.len(),
-        };
-        // SAFETY: The kernel copies into our destination. Rust never dereferences the
-        // shared memory, which may be malformed or unmapped due to a replacement.
-        let n = unsafe { libc::process_vm_readv(libc::getpid(), &destination, 1, &source, 1, 0) };
-        (n == out.len() as isize).then_some(())
+        // The kernel copies into our destination (sys::copy_mapped).
+        sys::copy_mapped(region.as_ptr().wrapping_add(offset).cast_const(), out)
     }
 
     fn frames(main: &VfsFile<'_>, layout: &Layout) -> Option<(Vec<u32>, HashMap<u32, u32>)> {
@@ -301,8 +298,9 @@ mod linux {
         unreachable!()
     }
 
+    #[cfg(target_os = "linux")]
     fn stat_fd(file: &serde_json::Value) -> Option<libc::stat> {
-        let fd = libc::c_int::try_from(file.get("h")?.as_i64()?).ok()?;
+        let fd = c_int::try_from(file.get("h")?.as_i64()?).ok()?;
         let mut stat = MaybeUninit::<libc::stat>::uninit();
         // SAFETY: FILESTAT identifies SQLite's borrowed, live descriptor.
         // fstat neither opens nor closes the file and initializes stat on success.
@@ -313,15 +311,42 @@ mod linux {
         (stat.st_mode & libc::S_IFMT == libc::S_IFREG && stat.st_nlink == 1).then_some(stat)
     }
 
+    #[cfg(target_os = "linux")]
     fn id(stat: &libc::stat) -> (u64, u64) {
         (stat.st_dev as u64, stat.st_ino as u64)
     }
 
+    #[cfg(target_os = "linux")]
     fn matches_stamp(stat: &libc::stat, stamp: &FileStamp) -> bool {
         id(stat) == stamp.id
             && u64::try_from(stat.st_size).ok() == Some(stamp.size)
             && (stat.st_mtime as i64, stat.st_mtime_nsec as i64) == stamp.modified
             && (stat.st_ctime as i64, stat.st_ctime_nsec as i64) == stamp.changed
+    }
+
+    /// The metadata of the handle SQLite reads this file through. Its FILESTAT names the
+    /// handle too, but WIN32_GET_HANDLE returns it typed.
+    #[cfg(windows)]
+    fn stat_handle(file: &VfsFile<'_>) -> Option<sys::Meta> {
+        let control = file.methods.xFileControl?;
+        let mut handle: *mut c_void = null_mut();
+        // SAFETY: WIN32_GET_HANDLE writes the borrowed, live handle of this file and
+        // nothing else; metadata reads neither open nor close it.
+        let result = unsafe {
+            control(file.pointer.as_ptr(), ffi::SQLITE_FCNTL_WIN32_GET_HANDLE, (&mut handle as *mut *mut c_void).cast())
+        };
+        if result != ffi::SQLITE_OK || handle.is_null() || handle == usize::MAX as *mut c_void {
+            return None;
+        }
+        sys::of_handle(handle).filter(|meta| meta.is_file() && meta.links() == 1)
+    }
+
+    #[cfg(windows)]
+    fn matches_stamp(meta: &sys::Meta, stamp: &FileStamp) -> bool {
+        meta.id() == stamp.id
+            && meta.len() == stamp.size
+            && meta.modified() == stamp.modified
+            && meta.changed() == stamp.changed
     }
 
     fn valid_wal_header(raw: &[u8; 32], header: &[u8; 48], size: u32) -> bool {
@@ -363,7 +388,7 @@ mod linux {
             let path = Path::new(db.path()?);
             if !db.is_readonly("main").ok()?
                 || !read_transaction(db)
-                || !builtin_unix(db)
+                || !builtin_vfs(db)
                 || !handle_matches(db, path)
                 || wal_header(db)? != header
             {
@@ -389,11 +414,14 @@ mod linux {
             let wal = VfsFile::get(db, ffi::SQLITE_FCNTL_JOURNAL_POINTER)?;
             let main_stat = main.filestat()?;
             let wal_stat = wal.filestat()?;
+            #[cfg(target_os = "linux")]
             let shm = main_stat.get("shm")?;
+            #[cfg(target_os = "linux")]
             let lock = shm.get("sharedMask")?.as_u64()?;
             // The Unix VFS sharedMask identifies the connection's held locks.
             // walTryBeginRead may choose read lock 0 on a fully backfilled WAL.
             // That reader ignores the WAL, and a writer can reset beneath it.
+            #[cfg(target_os = "linux")]
             if !(0x10..=0x80).contains(&lock)
                 || !lock.is_power_of_two()
                 || shm.get("exclMask")?.as_u64()? != 0
@@ -408,6 +436,31 @@ mod linux {
                 || id(&stat_fd(shm)?) != shm_id
             {
                 return None;
+            }
+            // os_win.c's FILESTAT reports no shared-memory locks. walTryBeginRead takes
+            // read lock 0, ignoring the WAL, only when WalCkptInfo.nBackfill equals the
+            // snapshot header's mxFrame. nBackfill only grows under one header, and goes
+            // back to 0 only with new salts (walRestartHdr), so with this header still
+            // published, a backfill short of its mxFrame proves a WAL read lock (1-4).
+            // A read-only connection holds no exclusive lock between calls. A WAL fully
+            // backfilled, which Linux can still accept, misses here.
+            #[cfg(windows)]
+            {
+                let region = main.region(0)?;
+                let mut backfill = [0; 4];
+                copy_region(region, 2 * 48, &mut backfill)?;
+                if word_native(&backfill) >= layout.frame_count
+                    || main_stat.get("vfs")?.as_str()? != "win32"
+                    || wal_stat.get("vfs")?.as_str()? != "win32"
+                    || main_stat.get("mmapSize").is_some()
+                    || wal_stat.get("mmapSize").is_some()
+                    || !matches_stamp(&stat_handle(&main)?, &files.main)
+                    || !matches_stamp(&stat_handle(&wal)?, wal_stamp)
+                    // SQLite names no handle for the -shm: identify the mapping itself.
+                    || sys::mapped_file(region.as_ptr())? != shm_id
+                {
+                    return None;
+                }
             }
             let mut epoch = [0; WAL_HEADER_BYTES as usize];
             wal.read(wal_stamp.size, 0, &mut epoch)?;
@@ -562,20 +615,31 @@ mod linux {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
     use super::*;
     use crate::cache::Generation;
     use rusqlite::OpenFlags;
     use std::fs;
-    use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     struct Scratch(PathBuf);
 
     impl Scratch {
+        #[cfg(windows)]
         fn new() -> Self {
+            // %TEMP% is under the user's profile, which only the user (and the system) can read.
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("loupe-wal-{}-{}-{next}", std::process::id(), std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        #[cfg(unix)]
+        fn new() -> Self {
+            use std::os::unix::ffi::OsStrExt;
             let path = std::env::temp_dir().join("loupe-wal-XXXXXX");
             let mut path = std::ffi::CString::new(path.as_os_str().as_bytes())
                 .unwrap()
@@ -760,18 +824,25 @@ mod tests {
 
             let sidecar = dir.0.join(format!("source.db{suffix}"));
             let old = dir.0.join("original");
-            let len = fs::metadata(&sidecar).unwrap().len();
-            fs::rename(&sidecar, &old).unwrap();
-            let substitute = fs::File::create(&sidecar).unwrap();
-            substitute.set_len(len).unwrap();
-            drop(substitute);
-            stable(&path);
-            let replacement = PinnedGeneration::capture(&reader, &path).unwrap();
-            assert!(
-                WalView::open(&reader, &replacement).is_none(),
-                "{suffix} was replaced"
-            );
-            fs::rename(&old, &sidecar).unwrap();
+            // os_win.c opens the -wal and -shm without FILE_SHARE_DELETE, so neither can
+            // be renamed, let alone replaced, while a connection holds it.
+            #[cfg(windows)]
+            assert!(fs::rename(&sidecar, &old).is_err(), "{suffix} was renamed");
+            #[cfg(unix)]
+            {
+                let len = fs::metadata(&sidecar).unwrap().len();
+                fs::rename(&sidecar, &old).unwrap();
+                let substitute = fs::File::create(&sidecar).unwrap();
+                substitute.set_len(len).unwrap();
+                drop(substitute);
+                stable(&path);
+                let replacement = PinnedGeneration::capture(&reader, &path).unwrap();
+                assert!(
+                    WalView::open(&reader, &replacement).is_none(),
+                    "{suffix} was replaced"
+                );
+                fs::rename(&old, &sidecar).unwrap();
+            }
         }
     }
 }

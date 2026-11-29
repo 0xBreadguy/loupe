@@ -1,6 +1,6 @@
 //! Linux and macOS, and the other Unixes: libc.
 use super::{LocalTime, ProcStat, ProcessAlive};
-use std::{io, process::Command, process::Stdio};
+use std::{io, path::{Path, PathBuf}, process::Command, process::Stdio};
 
 /// Calendar fields for epoch seconds in the process's local zone, from `localtime_r`.
 /// `None` when the C library cannot convert the value.
@@ -83,6 +83,13 @@ pub fn passwd_home() -> Option<std::ffi::OsString> {
         let bytes = unsafe { std::ffi::CStr::from_ptr(folder) }.to_bytes().to_vec();
         return Some(std::ffi::OsString::from_vec(bytes));
     }
+}
+
+/// The name SQLite's unix VFS gives a database opened by `path`, which is also what it names the
+/// `-wal` and `-shm` files after: the absolute path with every symbolic link resolved
+/// (`unixFullPathname`).
+pub fn sqlite_path(path: &Path) -> io::Result<PathBuf> {
+    std::fs::canonicalize(path)
 }
 
 /// The parent's process id. It changes to 1 (or a subreaper) when the parent exits.

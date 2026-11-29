@@ -220,6 +220,11 @@ fn groups_of(fixture: &Value) -> Vec<Group<'_>> {
 /// A machine whose timezone database lacks a zone would silently read it as UTC and report the
 /// clock groups as differing; say so instead.
 fn require_zone(zone: &str, offset_at_epoch: &str) {
+    // Windows reads zones from the system's ICU (platform/windows.rs), not from a tz database
+    // `date` could vouch for; the `date` there is Git's, which knows no zone names.
+    if cfg!(windows) {
+        return;
+    }
     let Ok(output) = Command::new("date").args(["-d", "@0", "+%z"]).env_clear().env("TZ", zone).output() else { return };
     if !output.status.success() {
         return;

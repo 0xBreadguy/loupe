@@ -5,7 +5,9 @@
 //! file with `O_NONBLOCK` (a FIFO never blocks) and must be a regular file, and the caller
 //! caps the size before reading.
 
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::path::Path;
 
@@ -78,7 +80,30 @@ pub(crate) fn open_under_root_nofollow(
         }
         Ok((file, meta))
     }
-    #[cfg(not(unix))]
+    // Windows: open every component by handle without following reparse points
+    // (symbolic links, junctions, OneDrive placeholders), so nothing is redirected or
+    // downloaded; see telemetry::windows_files::open_chain.
+    #[cfg(windows)]
+    {
+        let path = components.iter().fold(root.to_owned(), |p, c| p.join(c));
+        let file = crate::telemetry::windows_files::open_chain(&path, true, false)
+            .map(|mut chain| chain.pop().unwrap())
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    ReadError::Absent
+                } else {
+                    ReadError::Unreadable(io_kind_label(e.kind()))
+                }
+            })?;
+        let meta = file
+            .metadata()
+            .map_err(|e| ReadError::Unreadable(io_kind_label(e.kind())))?;
+        if !meta.is_file() {
+            return Err(ReadError::Unreadable("not a regular file".into()));
+        }
+        Ok((file, meta))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let mut cur = root.to_path_buf();
         for &comp in components {
@@ -175,7 +200,13 @@ pub(crate) fn sig_under_root_nofollow(
             st.st_size.max(0) as u64,
         ))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let path = components.iter().fold(root.to_owned(), |p, c| p.join(c));
+        let meta = crate::telemetry::windows_files::metadata(&path)?;
+        Some(sig_from_meta(&meta))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let mut cur = root.to_path_buf();
         for &comp in components {
@@ -217,14 +248,18 @@ pub(crate) fn read_bounded(file: File, meta: &fs::Metadata, cap: u64) -> Result<
     Ok(buf)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn file_sig(path: &Path, _follow_symlinks: bool) -> Option<(u64, u64, i128, u64)> {
-    let meta = fs::symlink_metadata(path).ok()?;
+    Some(sig_from_meta(&fs::symlink_metadata(path).ok()?))
+}
+
+#[cfg(not(unix))]
+fn sig_from_meta(meta: &fs::Metadata) -> (u64, u64, i128, u64) {
     let mtime = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as i128)
         .unwrap_or(0);
-    Some((0, 0, mtime, meta.len()))
+    (0, 0, mtime, meta.len())
 }

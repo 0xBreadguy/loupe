@@ -493,6 +493,12 @@ impl Screen {
         }
     }
 
+    /// The Windows integration test also handles ConPTY's relative cursor motion and erases.
+    #[cfg(windows)]
+    pub fn cursor(&self) -> (usize, usize) {
+        (self.x, self.y)
+    }
+
     fn feed(&mut self, b: u8) {
         if !self.esc.is_empty() || b == 0x1b {
             self.last = None;
@@ -798,7 +804,7 @@ mod tests {
     #[test]
     fn palette_change_repaints_an_unchanged_canvas_in_one_pass() {
         let mut enc = Encoder::new();
-        enc.colors = crate::color::Colors::from_env(|k| (k == "TERM").then(|| "xterm-256color".into()));
+        enc.colors = crate::color::Colors::from_env(false, |k| (k == "TERM").then(|| "xterm-256color".into()));
         let canvas = Canvas::new(4,2);
         let first = enc.encode(&canvas, true);
         assert!(enc.encode(&canvas, false).is_empty());

@@ -547,27 +547,37 @@ fn resolve_worktrees_directory(
     if setting.is_empty() {
         return Some(default_dir.to_path_buf());
     }
-    // expandHomePath: a leading `~` followed by the end or a separator.
+    // expandHomePath: a leading `~` followed by the end or a separator (on Windows `\` is
+    // a separator too, as it is for Node's `path.win32`).
     let expanded = match setting.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+        Some(rest) if rest.is_empty() || rest.starts_with(std::path::is_separator) => {
             PathBuf::from(format!("{}{rest}", home?.display()))
         }
         _ => PathBuf::from(setting),
     };
+    // On Windows an absolute path has a drive or UNC prefix; `path.resolve` keeps it.
     if !expanded.is_absolute() {
         return None;
     }
-    let mut resolved = PathBuf::from("/");
+    let mut resolved = PathBuf::new();
+    let mut named = 0usize;
     for part in expanded.components() {
         match part {
-            Component::Normal(name) => resolved.push(name),
-            Component::ParentDir => {
-                resolved.pop();
+            Component::Prefix(_) | Component::RootDir => resolved.push(part),
+            Component::Normal(name) => {
+                resolved.push(name);
+                named += 1;
             }
-            _ => {}
+            Component::ParentDir => {
+                if named > 0 {
+                    resolved.pop();
+                    named -= 1;
+                }
+            }
+            Component::CurDir => {}
         }
     }
-    (resolved.parent().is_some()).then_some(resolved)
+    (named > 0).then_some(resolved)
 }
 
 // ── thread timestamps (one read-only query, Storage only) ────────────────────

@@ -6,7 +6,6 @@
 pub mod anatomy;
 pub mod asks;
 pub mod bench;
-#[cfg(unix)]
 pub(crate) mod cache;
 pub mod cache_path;
 pub mod probe;

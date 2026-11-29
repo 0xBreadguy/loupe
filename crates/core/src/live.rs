@@ -173,14 +173,17 @@ pub struct Update {
     pub mismatch: bool,
 }
 
+/// Which file is at a path: device and inode on Unix; on Windows the volume serial number and
+/// file id, which name a file the same way. (Not its creation time: a file system may not
+/// keep one, and wine reports the inode's change time there, which every write moves.)
 #[derive(Clone, Debug, PartialEq)]
 struct Identity {
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
     inode: u64,
-    #[cfg(not(unix))]
-    created: Option<std::time::SystemTime>,
+    #[cfg(windows)]
+    key: crate::platform::FileKey,
 }
 fn identity(path: &Path) -> Result<Identity, SourceError> {
     let m = std::fs::metadata(path).map_err(|e| error(path, e))?;
@@ -192,10 +195,11 @@ fn identity(path: &Path) -> Result<Identity, SourceError> {
             inode: m.ino(),
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        let _ = m;
         Ok(Identity {
-            created: m.created().ok(),
+            key: crate::platform::file_stamp(path).map_err(|e| error(path, e))?.key,
         })
     }
 }

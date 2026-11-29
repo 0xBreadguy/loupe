@@ -34,7 +34,7 @@ checks/asks-count/    The asks-count harness: the corpus against the product
 checks/fixtures/      Synthetic inputs and recorded results, tracked
 checks/generated/     Scratch output, ignored
 themes/               The built-in color themes, compiled into the program
-install.sh            Installs, updates and removes the program for the current user
+install.sh, install.ps1  Install, update and remove the program for the current user on Linux and Windows
 loupe.svg             Desktop launcher icon installed alongside the program
 dashboard/install.sh  Forwards to install.sh; the path older installs update from
 manifest.json, Service.qml, BarWidget.qml, Status.js, ui/, i18n/, test/
@@ -84,9 +84,23 @@ node --test test/                                           # the bar widget
 
 A plain `cargo test` of the whole workspace also runs one test that reads `checks/generated/edge.json`. Run `checks/scripts/ci.sh` once, or `node --experimental-ffi --disable-warning=ExperimentalWarning checks/scripts/fixtures.ts` after `npm ci` in `oracle/`, to generate it.
 
-Two checks are not part of `ci.sh` because they need more than a build machine:
+Windows can be built and tested from Linux without touching the system or the real desktop:
+
+```sh
+source checks/windows/env.sh          # user-local rustup, llvm-mingw and wine
+export CARGO_TARGET_DIR=$HOME/.cache/loupe-win/target-your-task
+export WINEPREFIX=$HOME/.cache/loupe-win/prefix-your-task
+cargo build --release --locked --target x86_64-pc-windows-gnullvm
+cargo test --release --locked --target x86_64-pc-windows-gnullvm -p loupe-core --no-fail-fast
+$WINE "$CARGO_TARGET_DIR/x86_64-pc-windows-gnullvm/release/loupe-term.exe" --once --demo
+```
+
+Use a separate target directory, wine prefix and temporary directory for each concurrent task. `env.sh` unsets the display variables and disables wine's graphics drivers; keep it that way. Wine is compatibility evidence, not real-Windows verification. Wine's console bridge also garbles VT output, so screen frames are checked on real Windows by `crates/term/tests/conpty.rs` (the Windows job in `test.yml`, which runs on every pull request and on demand with `-f windows=true`). The focus-watcher test is ignored there because hosted runners have no signed-in desktop; run it with `-- --ignored` on a Windows desktop. Behavior that needs Windows Terminal, a Start-menu shortcut or an installed T3 Code has not run on a Windows desktop yet; say so when a change depends on it.
+
+These checks run separately from `ci.sh`:
 
 - `checks/scripts/window-parity.sh` runs both programs in a real terminal emulator inside an isolated desktop ([omabox](https://github.com/diogochaves/omabox)) and compares the windows pixel by pixel. Its header has the options.
+- `checks/scripts/windows-parity.sh` compares the Linux and Windows release builds on synthetic inputs in two time zones, including CLI bytes, exit codes and tmux frames. Set up the cross toolchain and headless Wine from `checks/windows/env.sh` first.
 - `checks/bench/` holds the measurement harnesses. Report a measurement as the median and range of at least five alternating trials, on built binaries that do not change during the run.
 
 The scale generator's legacy `--tier real` name selects a synthetic stress workload.
@@ -139,7 +153,7 @@ The widget lives at the repository root (`manifest.json`, `Service.qml`, `BarWid
 
 Document the purpose of any new source field in the pull request. Check the executed SQL and its query plan on the supported schema paths when changing item reads.
 
-**Do not run the installer against your own account to test it.** `checks/scripts/install-parity.mjs` runs it in a sandbox and fails if a real install changed while it ran. If you must run it by hand, use `env -i HOME=/some/scratch/folder PATH=/usr/bin:/bin ./install.sh ...`. A stand-in `HOME` alone is not enough: desktop sessions often export `XDG_DATA_HOME` and `XDG_CACHE_HOME` as absolute paths into the real account, and the installer honors them. It refuses that combination, but do not rely on the refusal.
+**Do not run an installer against your own account to test it.** `checks/scripts/install-parity.mjs` runs the Linux installer in a sandbox and fails if a real install changed while it ran. `checks/scripts/install-windows-test.ps1` runs `install.ps1` with `USERPROFILE`, `LOCALAPPDATA`, `APPDATA` and `T3CODE_HOME` pointed at scratch. If you must run the Linux installer by hand, use `env -i HOME=/some/scratch/folder PATH=/usr/bin:/bin ./install.sh ...`; a stand-in `HOME` alone is not enough when the session exports `XDG_DATA_HOME` or `XDG_CACHE_HOME` into the real account. On Windows, never replace only one of the per-user variables for a hand test; use the PowerShell sandbox script. Both installers refuse a stand-in profile that leaves files pointed at the real account, but do not rely on the refusal.
 
 **No windows on a real desktop from a check.** Anything that opens a terminal emulator goes through `window-parity.sh` and its isolated desktop.
 
@@ -161,8 +175,10 @@ Document the purpose of any new source field in the pull request. Check the exec
 | Storage (`crates/core/src/storage*`) | The core's tests and `checks/scripts/storage-walker.sh`, on Linux. |
 | Telemetry Check (`crates/core/src/telemetry*`) | The core's tests and `loupe --telemetry-check --demo`. Nothing in it may open a file outside the list under [Rules](#rules). |
 | A theme (`themes/`) | The core's tests and `loupe --theme-check NAME`. |
-| The installer (`install.sh`, `dashboard/install.sh`, `loupe.svg`) | `node --experimental-ffi checks/scripts/install-parity.mjs` after `npm ci` in `oracle/`, or `ci.sh`. Never the real account. |
+| The Linux installer (`install.sh`, `dashboard/install.sh`, `loupe.svg`) | `node --experimental-ffi checks/scripts/install-parity.mjs` after `npm ci` in `oracle/`, or `ci.sh`. Never the real account. |
+| The Windows installer (`install.ps1`, the generated `*.cmd` and `loupe-launch.ps1` behavior) | `pwsh -NoProfile -File checks/scripts/install-windows-test.ps1` in scratch. Run the command batch file under wine `cmd` when changing launcher text. Never a real account. |
 | The bar widget (`manifest.json`, `*.qml`, `Status.js`, `ui/`, `i18n/`) | `node --test test/`, and `omarchy plugin validate .` on a clean clone. |
+| Windows platform code (`crates/*/src/platform/windows.rs`, Windows cfgs) | The native Linux core tests in a separate target directory, plus the gnullvm build and core tests under wine with `checks/windows/env.sh`. For release packaging, `actionlint` on the workflows. |
 | A dependency (`Cargo.toml`, `Cargo.lock`) | `ci.sh`, and compare `THIRD-PARTY-NOTICES.md` with `checks/scripts/list-notice-crates.sh`. |
 | A command's output, its fields or its exit codes | The tests for that command, and `docs/agents.md` in the same pull request. For Recap, Tools or Trace JSON, bump the report's `JSON_SCHEMA` when a field is removed, renamed, or changes meaning or unit. |
 | A generated file | Its generator, named under [Rules](#rules), never a hand edit. |
@@ -202,4 +218,6 @@ Contributions are under the repository's license, MIT.
 
 `.github/workflows/macos-release.yml` is started by hand too. It runs `checks/scripts/package-macos.sh`, which builds one universal macOS program (minimum macOS 11.0, ad hoc signed) and archives it without `install.sh`; `--native-only` builds just the Mac it runs on.
 
-A release is the tag `vVERSION` on a commit of `main`, with the archives from that commit's runs (two for Linux, one for macOS) and one `SHA256SUMS` file listing them all. The version is the one in `Cargo.toml`. The badge in `README.md` and the `v=` lines in `README.md`, `docs/install.md` and `AGENTS.md` name it too, so change them in the same commit. Publishing a release is the maintainer's step.
+`.github/workflows/windows-release.yml` is started by hand too. It runs `checks/scripts/package-windows.ps1` for `x86_64-pc-windows-msvc` on `windows-latest` and `aarch64-pc-windows-msvc` on `windows-11-arm`, and keeps each zip plus its `SHA256SUMS` as the run's artifact. Nothing is published. GitHub only starts a workflow by hand once it is on the default branch; until then, try it from a throwaway branch with a `push` trigger added. The C runtime is linked statically (`.cargo/config.toml`), so `loupe-term.exe` imports only Windows system DLLs; check with `llvm-objdump -p` after changing the build.
+
+A release is the tag `vVERSION` on a commit of `main`, with the archives from that commit's runs (two for Linux, one for macOS, two for Windows) and one `SHA256SUMS` file listing them all. The version is the one in `Cargo.toml`. The badge in `README.md` and the `v=` lines in `README.md`, `docs/install.md` and `AGENTS.md` name it too, so change them in the same commit. Publishing a release is the maintainer's step.

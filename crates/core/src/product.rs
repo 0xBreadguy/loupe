@@ -1968,6 +1968,20 @@ mod home_rule_tests {
         assert_eq!(got.parent().unwrap().parent().unwrap().as_os_str().as_bytes(), b"/data/\xff ");
     }
 
+    /// The Windows form of the test above: a lone surrogate, which no UTF-8 string can hold,
+    /// passes through, and so does the trailing space.
+    #[cfg(windows)]
+    #[test]
+    fn t3_rules_pass_unpaired_surrogates_through_untrimmed() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let mut units: Vec<u16> = r"C:\data\".encode_utf16().collect();
+        units.extend([0xD800, u16::from(b' ')]);
+        let raw = std::ffi::OsString::from_wide(&units);
+        let got = database_in(Some(&raw), Some(OsStr::new(r"C:\h")), None, HomeRules::T3);
+        let folder: Vec<u16> = got.parent().unwrap().parent().unwrap().as_os_str().encode_wide().collect();
+        assert_eq!(folder, units);
+    }
+
     /// Linux follows the original; macOS and Windows follow T3.
     #[test]
     fn the_platform_picks_its_rules() {

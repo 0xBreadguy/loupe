@@ -229,6 +229,40 @@ fn tempdir() -> PathBuf {
 }
 static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(windows)]
+#[test]
+fn managed_roots_follow_t3s_resolution_on_windows() {
+    let settings = CleanupSettings {
+        worktrees_directory: "~\\trees".into(),
+        previous_worktrees_directories: vec![
+            "relative".into(),
+            "C:\\".into(),
+            "\\no-drive".into(),
+            "D:\\old\\..\\srv\\old".into(),
+            "~/other".into(),
+            "".into(),
+        ],
+        ..CleanupSettings::default()
+    };
+    let default = Path::new("C:\\Users\\h\\.t3\\worktrees");
+    let roots = managed_roots(&settings, default, Some(Path::new("C:\\Users\\h")));
+    assert_eq!(
+        roots,
+        [
+            default.to_path_buf(),
+            "C:\\Users\\h\\trees".into(),
+            "D:\\srv\\old".into(),
+            "C:\\Users\\h\\other".into(),
+        ]
+    );
+    assert!(custom_root(
+        &settings,
+        default,
+        Some(Path::new("C:\\Users\\h"))
+    ));
+}
+
+#[cfg(not(windows))]
 #[test]
 fn managed_roots_follow_t3s_resolution() {
     let settings = CleanupSettings {

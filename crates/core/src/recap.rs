@@ -16,10 +16,8 @@ use crate::{
     source::SourceError,
     terminal::{self, ProviderFamily},
 };
-#[cfg(unix)]
 use crate::cache;
 use rusqlite::{Connection, params};
-#[cfg(any(unix, test))]
 use rusqlite::OptionalExtension;
 use serde::Serialize;
 use std::{
@@ -319,20 +317,15 @@ impl Run {
 
 impl RunFacts {
     /// The version of the compact, little-endian item facts format.
-    #[cfg(any(unix, test))]
     const VERSION: u32 = 2;
     /// Bound a hit to 128 indexed reads, with at most 1 KiB of ordinal data.
-    #[cfg(any(unix, test))]
     const MAX_CARD_ORDINALS: usize = 128;
     /// The store accepts at most 1 MiB per entry.
-    #[cfg(any(unix, test))]
     const MAX_BYTES: usize = 1024 * 1024;
     /// Fixed fields, including the tool and ordinal counts.
-    #[cfg(any(unix, test))]
     const HEADER_BYTES: usize = 57;
 
     /// Keep numeric facts and exact timestamp bits for a later read.
-    #[cfg(any(unix, test))]
     fn to_bytes(&self) -> Option<Vec<u8>> {
         if self.unaddressable_card || self.card_ordinals.len() > Self::MAX_CARD_ORDINALS {
             return None;
@@ -365,7 +358,6 @@ impl RunFacts {
     }
 
     /// Refuse incomplete, unknown or impossible stored facts without trusting their lengths.
-    #[cfg(any(unix, test))]
     fn from_bytes(mut bytes: &[u8]) -> Option<Self> {
         /// Take a fixed number of bytes only when all of them remain.
         fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
@@ -855,7 +847,6 @@ pub fn take_cache_stats() -> Option<String> {
 
 /// Add a pass's counts to the report. Hits plus writes can be less than the
 /// finished count because the store validates eligibility on its own.
-#[cfg(unix)]
 fn record_cache_stats(hits: usize, finished: usize, written: usize) {
     if let Some(mut stats) = CACHE_STATS.get() {
         stats.opened = true;
@@ -867,11 +858,9 @@ fn record_cache_stats(hits: usize, finished: usize, written: usize) {
 }
 
 /// The store family for one run's item facts.
-#[cfg(unix)]
 const RUN_CACHE_KIND: &str = "recap.run";
 
 /// Recap considers a completed run finished once its status is no longer active.
-#[cfg(unix)]
 fn finished(run: &Run) -> bool {
     run.completed.is_some() && !matches!(run.status.as_str(), "running" | "waiting" | "starting")
 }
@@ -886,7 +875,6 @@ fn finished(run: &Run) -> bool {
 /// commit lands during the read, every run is read again, at the filling cost. How often that
 /// happens on a machine where agents are working has not been measured. This function is the
 /// one place to change when the store becomes the default.
-#[cfg(unix)]
 fn cache_enabled() -> bool {
     std::env::var_os("LOUPE_CACHE").is_some_and(|value| value == "1")
         && !std::env::var_os("LOUPE_NO_CACHE").is_some_and(|value| value == "1")
@@ -989,13 +977,11 @@ impl fanout::Reader for ItemReader {
 }
 
 /// Workers for a cached pass must prove they see the main connection's snapshot.
-#[cfg(unix)]
 struct CachedItemReader<'a> {
     items: &'a ItemReader,
     token: cache::SourceToken,
 }
 
-#[cfg(unix)]
 impl<'a> fanout::Reader for CachedItemReader<'a> {
     type Scope = &'a Run;
     type Output = WorkerItems;
@@ -1065,7 +1051,6 @@ fn read_file_items(db: &Connection, facts: &mut Facts, reader: &ItemReader, work
 }
 
 /// Look up the period's finished runs together and save the facts read on misses together.
-#[cfg(unix)]
 fn read_cached_items(
     db: &Connection,
     facts: &mut Facts,
@@ -1102,7 +1087,6 @@ fn read_cached_items(
 }
 
 /// Use decoded hits and refresh their cards; send the item facts of each miss to `save`.
-#[cfg(any(unix, test))]
 fn read_items_with_hits(
     db: &Connection,
     facts: &mut Facts,
@@ -1188,7 +1172,6 @@ fn read_items(db: &Connection, facts: &mut Facts, now: f64, times: TimeQuery) ->
 }
 
 /// Select the real schema's run/ordinal index, or the equivalent fixture index.
-#[cfg(any(unix, test))]
 fn run_card_index(db: &Connection) -> rusqlite::Result<Option<String>> {
     prepare(db, "SELECT name FROM sqlite_master WHERE type='index' AND name IN (?1,'demo_items_by_run') ORDER BY name DESC LIMIT 1")?
         .query_row([format!("{P}turn_items_run_ordinal_idx")], |row| row.get(0))
@@ -1196,7 +1179,6 @@ fn run_card_index(db: &Connection) -> rusqlite::Result<Option<String>> {
 }
 
 /// Prepare the narrow lookup of all card rows at a run's ordinal.
-#[cfg(any(unix, test))]
 fn prepare_run_cards<'a>(db: &'a Connection, index: &str, times: TimeQuery) -> rusqlite::Result<ItemQuery<'a>> {
     let columns = match times {
         TimeQuery::Sqlite => "json_extract(payload_json,'$.startedAt'),json_extract(payload_json,'$.completedAt')",
@@ -1212,7 +1194,6 @@ fn prepare_run_cards<'a>(db: &'a Connection, index: &str, times: TimeQuery) -> r
 }
 
 /// Read each remembered ordinal from this transaction, using the card's current state.
-#[cfg(any(unix, test))]
 fn run_cards(query: &mut ItemQuery<'_>, run: &Run, now: f64, ordinals: &[i64]) -> rusqlite::Result<Vec<Ask>> {
     let mut asks = Vec::new();
     for ordinal in ordinals {
@@ -2066,13 +2047,10 @@ pub fn load(path: &Path, period: &Period, local: Local) -> Result<Recap, SourceE
     let db = open(path)?;
     let reader = ItemReader { now: period.now, times: TimeQuery::configured() };
     let workers = ItemWorkers { path, count: fanout::configured_workers() };
-    #[cfg(unix)]
     let probe = if cache_enabled() { cache::Snapshot::probe(&db, path) } else { None };
     let facts = read_in_transaction(&db, path, || {
-        #[cfg(unix)]
         let cache = probe.and_then(|probe| probe.open(&db));
         read(&db, period, |facts| {
-            #[cfg(unix)]
             if let Some(cache) = cache {
                 record_cache_stats(0, 0, 0);
                 return read_cached_items(&db, facts, &reader, &workers, cache, || {});
@@ -2495,19 +2473,23 @@ mod tests {
     }
 
     /// A private file source and cache for the worker tests.
-    #[cfg(unix)]
     struct WorkerFixture {
         dir: std::path::PathBuf,
         source: std::path::PathBuf,
     }
 
-    #[cfg(unix)]
     impl WorkerFixture {
         /// Write four runs, enough to make the file reader use more than one connection.
         fn new() -> Self {
-            let output = std::process::Command::new("mktemp").arg("-d").output().unwrap();
-            assert!(output.status.success());
-            let dir = std::path::PathBuf::from(std::str::from_utf8(&output.stdout).unwrap().trim_end());
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "loupe-recap-workers-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            // A folder left by an earlier process with this id (ids are reused) is replaced.
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
             let source = dir.join("recap.sqlite");
             let fixture = Self { dir, source };
             let db = by_hand();
@@ -2522,7 +2504,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     impl Drop for WorkerFixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
@@ -2530,7 +2511,6 @@ mod tests {
     }
 
     /// Check the worker queries directly so a serial retry cannot hide a setup failure.
-    #[cfg(unix)]
     #[test]
     fn recap_workers_prepare_each_timestamp_query() {
         let fixture = WorkerFixture::new();
@@ -2551,7 +2531,7 @@ mod tests {
     }
 
     /// A WAL commit between pins must change neither the report nor the store.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn recap_cache_rereads_workers_on_a_newer_snapshot() {
         let fixture = WorkerFixture::new();

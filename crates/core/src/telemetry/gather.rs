@@ -1,6 +1,6 @@
 //! Bounded, zero-secret local file gathering and cheap stat-based fingerprinting.
 //!
-//! This is the ONLY module in `telemetry` that touches the filesystem or process table.
+//! Windows-specific handle and registry access lives in the sibling Windows modules.
 //! Every path and system call is injected via [`Paths`], `var`, and [`System`] so tests
 //! never open `~/.t3`, `/etc/t3code/policy.json`, or `/etc/hosts` on the host.
 //!
@@ -22,7 +22,9 @@ use crate::safe_file::{
 };
 use serde::Deserialize;
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -70,13 +72,17 @@ impl Paths {
         };
         let macos_managed_prefs = cfg!(target_vendor = "apple")
             .then(|| PathBuf::from("/Library/Managed Preferences/com.t3tools.t3code.plist"));
-        let hosts = if cfg!(windows) {
-            PathBuf::from(r"C:\Windows\System32\drivers\etc\hosts")
-        } else {
-            PathBuf::from("/etc/hosts")
-        };
+        #[cfg(windows)]
+        let hosts = super::windows_files::hosts_path();
+        #[cfg(unix)]
+        let hosts = PathBuf::from("/etc/hosts");
         let nsswitch = cfg!(target_os = "linux").then(|| PathBuf::from("/etc/nsswitch.conf"));
-        let home_dir = env.home.as_ref().map(PathBuf::from);
+        // Only Unix shell startup files use this root.
+        let home_dir = env
+            .home
+            .as_ref()
+            .filter(|_| !cfg!(windows))
+            .map(PathBuf::from);
         let config_dir = if cfg!(target_os = "linux") {
             std::env::var_os("XDG_CONFIG_HOME")
                 .filter(|v| !v.is_empty())
@@ -173,6 +179,10 @@ pub fn fingerprint(paths: &Paths, runtime_pid: Option<u32>, sys: &dyn System) ->
         sig_under_root_nofollow(&paths.data_folder, &["userdata", "anonymous-id"]),
         system_file_sig(&paths.hosts),
     ];
+    #[cfg(windows)]
+    if paths.policy == Path::new(super::windows_policy::FILE_PATH) {
+        files.extend(super::windows_policy::fingerprint());
+    }
     if let Some(nss) = &paths.nsswitch {
         files.push(system_file_sig(nss));
     }
@@ -212,6 +222,11 @@ fn system_file_sig(path: &Path) -> Option<(u64, u64, i128, u64)> {
         }
         return file_sig(&canon, false);
     }
+    #[cfg(windows)]
+    {
+        sig_from_meta(&super::windows_files::metadata(path)?)
+    }
+    #[cfg(unix)]
     file_sig(path, true)
 }
 
@@ -255,6 +270,10 @@ fn stamp_from_meta(meta: &fs::Metadata) -> Stamp {
 }
 
 fn shorten(path: &Path, home: Option<&str>) -> String {
+    #[cfg(windows)]
+    if let Some(rest) = home.and_then(|h| path.strip_prefix(h).ok()) {
+        return Path::new("~").join(rest).display().to_string();
+    }
     let raw = path.to_string_lossy();
     if let Some(h) = home.filter(|h| h.len() > 1) {
         let prefix = format!("{h}/");
@@ -273,6 +292,8 @@ pub fn current_platform() -> Platform {
         Platform::Linux
     } else if cfg!(target_vendor = "apple") {
         Platform::MacOs
+    } else if cfg!(windows) {
+        Platform::Windows
     } else {
         Platform::Other
     }
@@ -311,6 +332,31 @@ pub fn gather(
             None => format!("telemetry unset ({})", p.organization),
         },
     ));
+    #[cfg(windows)]
+    let policy = if paths.policy == Path::new(super::windows_policy::FILE_PATH) {
+        let registry = super::windows_policy::read();
+        reads.push(record_for(
+            "registry_policy",
+            Path::new(super::windows_policy::LABEL),
+            None,
+            &registry,
+            |p| match p.telemetry {
+                Some(value) => format!("telemetry: {value} ({})", p.organization),
+                None => format!("telemetry unset ({})", p.organization),
+            },
+        ));
+        match (policy, registry) {
+            (file, Read::Absent) => file,
+            (Read::Absent, registry) => registry,
+            (Read::Unreadable(err), _) | (_, Read::Unreadable(err)) => Read::Unreadable(err),
+            _ => Read::Invalid {
+                reason: "policy file and registry policy both present".into(),
+                attempted_telemetry_off: false,
+            },
+        }
+    } else {
+        policy
+    };
     let macos_managed_prefs_present = if let Some(prefs) = &paths.macos_managed_prefs {
         if let Ok(meta) = fs::symlink_metadata(prefs) {
             reads.push(ReadRecord {
@@ -475,6 +521,10 @@ pub fn gather(
         detail: "excluded by design".into(),
     });
 
+    #[cfg(windows)]
+    let data_folder_exists =
+        super::windows_files::metadata(&paths.userdata()).is_some_and(|m| m.is_dir());
+    #[cfg(unix)]
     let data_folder_exists = fs::symlink_metadata(paths.userdata()).is_ok();
     let uwsm_detected = paths
         .uwsm_dir
@@ -555,10 +605,12 @@ fn record_for<T>(
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn is_os_config_path(path: &Path) -> bool {
     path.starts_with("/etc") || path.starts_with("/Library")
 }
 
+#[cfg(unix)]
 pub(crate) fn is_trusted_system_target(canon: &Path) -> bool {
     canon.starts_with("/etc")
         || canon.starts_with("/private/etc")
@@ -581,16 +633,11 @@ fn stamp_under_root_nofollow(root: &Path, components: &[&str]) -> Option<Stamp> 
             len: st.st_size.max(0) as u64,
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let mut cur = root.to_path_buf();
-        for &comp in components {
-            cur.push(comp);
-            if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
-                return None;
-            }
-        }
-        fs::symlink_metadata(&cur).ok().map(|m| stamp_from_meta(&m))
+        let path = components.iter().fold(root.to_owned(), |p, c| p.join(c));
+        let meta = super::windows_files::metadata(&path)?;
+        Some(stamp_from_meta(&meta))
     }
 }
 
@@ -644,23 +691,35 @@ fn open_system_regular(path: &Path) -> Result<(File, fs::Metadata), ReadError> {
         }
         Ok((file, meta))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let file = OpenOptions::new().read(true).open(path).map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                ReadError::Absent
-            } else {
-                ReadError::Unreadable(io_kind_label(e.kind()))
-            }
-        })?;
-        let meta = file
-            .metadata()
-            .map_err(|e| ReadError::Unreadable(io_kind_label(e.kind())))?;
-        if !meta.is_file() {
-            return Err(ReadError::Unreadable("not a regular file".into()));
-        }
-        Ok((file, meta))
+        open_windows_regular(path)
     }
+}
+
+#[cfg(windows)]
+fn open_windows_regular(path: &Path) -> Result<(File, fs::Metadata), ReadError> {
+    let opened = if path == Path::new(super::windows_policy::FILE_PATH)
+        || path == super::windows_files::hosts_path()
+    {
+        super::windows_files::system_file(path)
+    } else {
+        super::windows_files::open_chain(path, true, false).map(|mut chain| chain.pop().unwrap())
+    };
+    let file = opened.map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            ReadError::Absent
+        } else {
+            ReadError::Unreadable(io_kind_label(e.kind()))
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ReadError::Unreadable(io_kind_label(e.kind())))?;
+    if !meta.is_file() {
+        return Err(ReadError::Unreadable("not a regular file".into()));
+    }
+    Ok((file, meta))
 }
 
 fn read_bounded_from_file(file: File, meta: fs::Metadata, cap: u64) -> Result<(String, Stamp), ReadError> {
@@ -746,12 +805,16 @@ pub(crate) fn read_policy(path: &Path) -> Read<Policy> {
             };
         }
     };
-    let attempted_off = serde_json::from_str::<serde_json::Value>(&raw)
+    parse_policy(&raw, stamp)
+}
+
+pub(super) fn parse_policy(raw: &str, stamp: Stamp) -> Read<Policy> {
+    let attempted_off = serde_json::from_str::<serde_json::Value>(raw)
         .ok()
         .and_then(|v| v.get("limits")?.get("telemetry")?.as_bool())
         == Some(false);
 
-    match serde_json::from_str::<RawPolicy>(&raw) {
+    match serde_json::from_str::<RawPolicy>(raw) {
         Ok(parsed) => {
             if parsed.schema_version != 1 {
                 return Read::Invalid {
@@ -954,6 +1017,18 @@ fn classify_server(runtime: &Read<Runtime>, sys: &dyn System) -> Server {
     }
 }
 
+/// Windows shells, by executable name without `.exe` (platform `process_stat`'s `comm`):
+/// Command Prompt, Windows PowerShell, PowerShell 7, and Git for Windows' bash (already above).
+fn is_windows_shell(comm_lower: &str) -> bool {
+    matches!(comm_lower, "cmd" | "powershell" | "pwsh")
+}
+
+/// The Windows desktop: Explorer (Start menu, taskbar and shortcuts start programs as its
+/// children) and T3's desktop app, whose executable is `T3 Code (Beta).exe`.
+fn is_windows_desktop(comm_lower: &str) -> bool {
+    comm_lower == "explorer" || comm_lower.starts_with("t3 code")
+}
+
 fn classify_ancestry(start_ppid: u32, loupe_ancestors: &[u32], sys: &dyn System) -> Launch {
     let mut cur = start_ppid;
     let mut seen = Vec::new();
@@ -970,7 +1045,8 @@ fn classify_ancestry(start_ppid: u32, loupe_ancestors: &[u32], sys: &dyn System)
         if matches!(
             comm_lower.as_str(),
             "bash" | "zsh" | "fish" | "sh" | "dash" | "nu" | "xonsh" | "elvish"
-        ) {
+        ) || (cfg!(windows) && is_windows_shell(&comm_lower))
+        {
             let same = loupe_ancestors.contains(&cur);
             return Launch::Shell {
                 comm: st.comm,
@@ -991,7 +1067,8 @@ fn classify_ancestry(start_ppid: u32, loupe_ancestors: &[u32], sys: &dyn System)
                     | "electron"
                     | "t3code"
             ) || comm_lower.contains("t3-code")
-                || comm_lower.contains("launcher"))
+                || comm_lower.contains("launcher")
+                || (cfg!(windows) && is_windows_desktop(&comm_lower)))
         {
             desktop_comm = Some(st.comm.clone());
         }
@@ -1659,4 +1736,55 @@ fn detect_shell_rc_source(home_dir: &Path, shell: &EnvSet) -> Option<ShellRcSour
         }
     }
     None
+}
+
+#[cfg(all(test, windows))]
+mod windows_launch_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct Tree(HashMap<u32, (&'static str, u32)>);
+
+    impl System for Tree {
+        fn alive(&self, _pid: u32) -> ProcessAlive {
+            ProcessAlive::Alive
+        }
+        fn stat(&self, pid: u32) -> Option<ProcStat> {
+            self.0.get(&pid).map(|(comm, ppid)| ProcStat {
+                comm: (*comm).into(),
+                ppid: *ppid,
+                started_ms: None,
+            })
+        }
+        fn loupe_ancestors(&self) -> Vec<u32> {
+            vec![30]
+        }
+    }
+
+    /// A T3 server started from PowerShell is a shell launch; one started by T3's desktop app,
+    /// itself started from Explorer, is a desktop launch named after the app.
+    #[test]
+    fn windows_shells_and_the_desktop_are_recognised() {
+        let tree = Tree(HashMap::from([
+            (10, ("node", 20)),
+            (20, ("pwsh", 30)),
+            (30, ("WindowsTerminal", 4)),
+            (40, ("node", 50)),
+            (50, ("T3 Code (Beta)", 60)),
+            (60, ("explorer", 4)),
+            (70, ("cmd", 30)),
+        ]));
+        assert!(matches!(
+            classify_ancestry(20, &tree.loupe_ancestors(), &tree),
+            Launch::Shell { ref comm, same_as_loupe: false } if comm == "pwsh"
+        ));
+        assert!(matches!(
+            classify_ancestry(70, &tree.loupe_ancestors(), &tree),
+            Launch::Shell { ref comm, .. } if comm == "cmd"
+        ));
+        assert!(matches!(
+            classify_ancestry(50, &tree.loupe_ancestors(), &tree),
+            Launch::Desktop(ref comm) if comm == "T3 Code (Beta)"
+        ));
+    }
 }
