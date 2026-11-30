@@ -23,6 +23,9 @@ struct Saved {
     fd: i32,
     out: i32,
     orig: libc::termios,
+    /// Each descriptor's file status flags before `O_NONBLOCK` was added, or -1 if unread.
+    /// The shell shares these open files, so they go back exactly as they were.
+    flags: [libc::c_int; 2],
 }
 
 /// Register a report that also runs when a headless command exits directly.
@@ -311,6 +314,14 @@ fn restore_now() {
         let _ = write_all_fd(saved.out, crate::THEME_MODE_OFF);
     }
     let _ = write_all_fd(saved.out, LEAVE_TERM);
+    // Back to blocking (or whatever they were), last to first: when both name one open file,
+    // both saved values were read before either was changed, so the order can't leave it
+    // non-blocking.
+    for (fd, flags) in [(saved.out, saved.flags[1]), (saved.fd, saved.flags[0])] {
+        if flags >= 0 {
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+        }
+    }
     // SAFETY: `orig` is the attribute block `tcgetattr` filled in.
     unsafe { libc::tcsetattr(saved.fd, libc::TCSANOW, &saved.orig) };
 }
@@ -336,13 +347,15 @@ pub fn enter_raw() -> io::Result<Restorer> {
     if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    for fd in [fd, out] {
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // Read both before changing either: on a terminal, stdin and stdout are usually one open
+    // file, and the second read would otherwise see the first change.
+    let flags = [fd, out].map(|fd| unsafe { libc::fcntl(fd, libc::F_GETFL) });
+    for (fd, flags) in [(fd, flags[0]), (out, flags[1])] {
         if flags >= 0 {
             unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
         }
     }
-    *RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Saved { fd, out, orig });
+    *RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Saved { fd, out, orig, flags });
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_now();

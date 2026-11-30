@@ -1223,6 +1223,10 @@ pub fn list(tools: &Tools, source: Source, width: usize) -> String {
     while out.last().is_some_and(|line| line.is_empty()) {
         out.pop();
     }
+    // This list goes to stdout as it is, without a Canvas to clean it, and carries names T3
+    // recorded (tools, MCP servers, providers, threads). Blank control and bidi characters the
+    // way every other view does, so a recorded name can't drive the terminal.
+    let out: Vec<String> = out.iter().map(|line| terminal::clean(line)).collect();
     fit_list(&out, width).join("\n")
 }
 
@@ -1404,6 +1408,29 @@ mod tests {
                 assert!(!before.contains("none"), "too few to say follows none: {line}");
                 assert!(before.chars().any(|c| c.is_ascii_digit()), "too few to say follows no count: {line}");
             }
+        }
+    }
+
+    #[test]
+    fn list_blanks_controls_in_recorded_names() {
+        let mut tools = value(SAMPLE);
+        let hostile = "x\x1b]52;c;cHduZWQ=\x07\x1b[2J\u{202e}y";
+        for row in &mut tools.tools {
+            row.name = Some(hostile.into());
+            row.server = Some(hostile.into());
+        }
+        for provider in &mut tools.providers {
+            provider.provider = hostile.into();
+        }
+        for call in &mut tools.longest {
+            call.name = Some(hostile.into());
+            call.thread = hostile.into();
+        }
+        assert!(!tools.tools.is_empty() && !tools.providers.is_empty() && !tools.longest.is_empty());
+        for width in [30, 60, 79] {
+            let listed = list(&tools, Source::Records, width);
+            assert!(listed.contains('y'), "the names are still shown: {listed}");
+            assert!(!listed.chars().any(|c| c != '\n' && terminal::is_hidden(c)), "a control reached the list at {width}: {listed:?}");
         }
     }
 
