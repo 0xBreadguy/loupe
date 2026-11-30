@@ -305,6 +305,16 @@ impl Pty {
             self.buf.windows(LEAVE_TERM.len()).any(|w| w == LEAVE_TERM),
             "leave sequence missing from output"
         );
+        // The child's stdin and stdout are duplicates of `slave`, so they share its open file
+        // and its status flags, as a shell's terminal does. The program makes them non-blocking
+        // while it runs; leaving them that way breaks the shell's reads after it exits. (macOS
+        // revokes this side's slave when the child exits, so the check is Linux's.)
+        #[cfg(not(target_os = "macos"))]
+        {
+            let flags = unsafe { libc::fcntl(self.slave, libc::F_GETFL) };
+            assert!(flags >= 0, "F_GETFL: {}", io::Error::last_os_error());
+            assert_eq!(flags & libc::O_NONBLOCK, 0, "the terminal was left non-blocking");
+        }
     }
 }
 
