@@ -1,5 +1,25 @@
 //! Win32 console records and VT output. Both a classic console and a ConPTY session expose
 //! console handles to the application.
+mod tray;
+pub use tray::run_tray;
+
+pub fn open_dashboard(args: &[std::ffi::OsString]) -> io::Result<()> {
+    let mut cmd = std::process::Command::new("wt.exe");
+    cmd.args(["-w", "loupe", "new-tab", "--title", "Loupe"]);
+    if let Ok(exe) = std::env::current_exe() {
+        cmd.arg(exe);
+    } else {
+        cmd.arg("loupe");
+    }
+    cmd.args(args);
+    if cmd.spawn().is_ok() {
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?;
+    std::process::Command::new(exe).args(args).spawn()?;
+    Ok(())
+}
+
 use super::{Ready, Signals};
 use crate::{ENTER_TERM, GRAPHEME_OFF, LEAVE_TERM, THEME_MODE_OFF};
 use std::{

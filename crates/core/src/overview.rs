@@ -383,12 +383,13 @@ pub(crate) fn draw_header_kpis_limits(
         .and_then(|id| prepared.by_id.get(id.as_str()).map(|i| s.snap.agents[*i].as_ref()));
     draw_header(c, s, p, linked, false);
     let mut result = draw_kpis(c, 1, s, p, face_for(w, h), h >= 30, prepared);
-    let limited: Vec<&Provider> = s.usage.iter().filter(|u| !u.limits.is_empty()).collect();
+    let limited: Vec<&Provider> = s.usage_providers().iter().filter(|u| !u.limits.is_empty()).collect();
     if !limited.is_empty() {
+        let remaining = s.uses_daily_usage();
         result.main_top += if h < 36 {
-            limits_line(c, result.main_top, w, &limited, p)
+            limits_line(c, result.main_top, w, &limited, p, s.now, remaining)
         } else {
-            limits(c, result.main_top, w, &limited, p, s.now)
+            limits(c, result.main_top, w, &limited, p, s.now, remaining)
         };
     }
     result
@@ -561,7 +562,8 @@ fn draw_kpis(
             }
         });
     let peak_ratio = peak.and_then(|a| ratio(a));
-    let today = s.usage.iter().map(|u| u.today).sum::<f64>();
+    let usage = s.usage_providers();
+    let today = usage.iter().map(|u| u.today).sum::<f64>();
     let blind = s.snap.at == 0. || s.error.is_some();
     let mut tiles = vec![
         Tile {
@@ -627,16 +629,16 @@ fn draw_kpis(
         },
         Tile {
             label: "TOKENS TODAY",
-            value: if s.usage.is_empty() {
+            value: if usage.is_empty() {
                 "—".into()
             } else {
                 tokens(today)
             },
             color: if today > 0. { p.fg } else { p.dim },
-            quiet: today == 0. || s.usage.is_empty(),
+            quiet: today == 0. || usage.is_empty(),
             alert: false,
-            note: if s.usage.is_empty() {
-                "no Omarchy usage data".into()
+            note: if usage.is_empty() {
+                if s.themes { "no token totals reported" } else { "no Omarchy usage data" }.into()
             } else if today == 0. {
                 "none yet today".into()
             } else {
@@ -894,8 +896,12 @@ fn draw_kpis(
                 }
             }
             4 => {
-                let mut col = 0;
-                for u in s.usage.iter().filter(|u| u.today > 0.) {
+                let mut col = if s.uses_daily_usage() {
+                    c.text(sx, sy, "T3 · ", p.dim)
+                } else {
+                    0
+                };
+                for u in usage.iter().filter(|u| u.today > 0.) {
                     let t = format!("{} {}", u.id, tokens(u.today));
                     if col + width(&t) + 2 > sw {
                         break;
@@ -904,7 +910,7 @@ fn draw_kpis(
                         sx + col,
                         sy,
                         '●',
-                        family_color(p, family(&u.id, None)),
+                        family_color(p, family(&u.id, s.uses_daily_usage().then_some(u.id.as_str()))),
                         None,
                         false,
                     );
@@ -928,7 +934,46 @@ fn clean_limit_label(l: &Limit) -> String {
         label
     }
 }
-fn limits(c: &mut Canvas, y: i32, w: i32, providers: &[&Provider], p: &Palette, now: f64) -> i32 {
+struct LimitMeter {
+    fill: f64,
+    marker: Option<f64>,
+    percent: String,
+    ahead: bool,
+    under: bool,
+}
+
+impl LimitMeter {
+    fn new(limit: &Limit, now: f64, remaining: bool) -> Self {
+        // T3's shared usageLimits.ts rounds the remaining percentage after
+        // subtracting the reported used percentage. Its pace mark is time left.
+        if remaining {
+            let used = (limit.percent * 100.).clamp(0., 100.);
+            let left = terminal::js_round(100. - used);
+            let elapsed = limit.resets_at.zip(limit.window_ms)
+                .filter(|(_, window)| *window > 0.)
+                .map(|(reset, window)| (1. - (reset - now) / window).clamp(0., 1.))
+                .or(limit.elapsed);
+            Self {
+                fill: left / 100.,
+                marker: elapsed.map(|elapsed| 1. - elapsed),
+                percent: format!("{}% left", terminal::js_number(left)),
+                ahead: elapsed.is_some_and(|elapsed| used - elapsed * 100. > 5.),
+                under: elapsed.is_some_and(|elapsed| elapsed * 100. - used > 5.),
+            }
+        } else {
+            Self {
+                fill: limit.percent,
+                marker: limit.elapsed,
+                percent: format!("{}%", terminal::js_number(terminal::js_round(limit.percent * 100.))),
+                ahead: limit.elapsed.is_some_and(|elapsed| limit.percent > elapsed + 0.08)
+                    && limit.percent >= 0.15,
+                under: false,
+            }
+        }
+    }
+}
+
+fn limits(c: &mut Canvas, y: i32, w: i32, providers: &[&Provider], p: &Palette, now: f64, remaining: bool) -> i32 {
     let rows: Vec<_> = providers
         .iter()
         .flat_map(|u| {
@@ -949,7 +994,7 @@ fn limits(c: &mut Canvas, y: i32, w: i32, providers: &[&Provider], p: &Palette, 
         w - 2,
         "LIMITS",
         p,
-        "│ marks time elapsed in each window",
+        if remaining { "│ marks time left in each window" } else { "│ marks time elapsed in each window" },
         p.dim,
     );
     for (n, (u, l, first)) in rows.iter().enumerate() {
@@ -964,11 +1009,12 @@ fn limits(c: &mut Canvas, y: i32, w: i32, providers: &[&Provider], p: &Palette, 
             *first || n % per_col == 0,
             p,
             now,
+            remaining,
         );
     }
     per_col as i32 + 1
 }
-fn limits_line(c: &mut Canvas, y: i32, w: i32, providers: &[&Provider], p: &Palette) -> i32 {
+fn limits_line(c: &mut Canvas, y: i32, w: i32, providers: &[&Provider], p: &Palette, now: f64, remaining: bool) -> i32 {
     let mut x = 1 + c.text_bold(1, y, "LIMITS", p.text2) + 2;
     let mut worst: Vec<_> = providers
         .iter()
@@ -987,9 +1033,8 @@ fn limits_line(c: &mut Canvas, y: i32, w: i32, providers: &[&Provider], p: &Pale
             clean_limit_label(l)
         );
         let hot = l.percent >= 0.9;
-        let ahead = l.elapsed.is_some_and(|e| l.percent > e + 0.08) && l.percent >= 0.15;
-        let pct = format!("{}%", terminal::js_number(terminal::js_round(l.percent * 100.)));
-        let ww = 2 + width(&name) + 1 + 8 + 1 + width(&pct) + if ahead { 2 } else { 0 };
+        let meter = LimitMeter::new(l, now, remaining);
+        let ww = 2 + width(&name) + 1 + 8 + 1 + width(&meter.percent) + if meter.ahead { 2 } else { 0 };
         let more = worst.len() - i - 1;
         if x + ww
             + if more > 0 {
@@ -1012,10 +1057,10 @@ fn limits_line(c: &mut Canvas, y: i32, w: i32, providers: &[&Provider], p: &Pale
             x,
             y,
             8,
-            l.percent,
+            meter.fill,
             p.rule,
             true,
-            l.elapsed,
+            meter.marker,
             p,
             |k, cells| {
                 if hot {
@@ -1025,8 +1070,8 @@ fn limits_line(c: &mut Canvas, y: i32, w: i32, providers: &[&Provider], p: &Pale
                 }
             },
         );
-        x += 9 + c.text_bold(x + 9, y, &pct, if hot { p.hot } else { p.fg });
-        if ahead {
+        x += 9 + c.text_bold(x + 9, y, &meter.percent, if hot { p.hot } else { p.fg });
+        if meter.ahead {
             x += 1 + c.text(x + 1, y, "▲", p.hot);
         }
         x += 3;
@@ -1043,6 +1088,7 @@ fn limit_row(
     named: bool,
     p: &Palette,
     now: f64,
+    remaining: bool,
 ) {
     let narrow = w < 96;
     if named {
@@ -1076,7 +1122,7 @@ fn limit_row(
     c.text(x, y, &fit(&clean_limit_label(l), lw - 1), p.dim);
     x += lw;
     let hot = l.percent >= 0.9;
-    let ahead = l.elapsed.is_some_and(|e| l.percent > e + 0.08) && l.percent >= 0.15;
+    let meter = LimitMeter::new(l, now, remaining);
     let reset = l
         .resets_at
         .map(|r| format!("↩ {}", short_duration((r - now).max(0.) / 1000.)))
@@ -1085,16 +1131,19 @@ fn limit_row(
         ""
     } else if hot {
         "near limit"
-    } else if ahead {
+    } else if meter.ahead {
         "▲ ahead of pace"
     } else if u.stale {
         "stale"
+    } else if meter.under {
+        "under pace"
     } else {
         "on pace"
     };
+    let percent_width = if remaining { 9 } else { 4 };
     let bw = (x0 + w
         - x
-        - 5
+        - (percent_width as i32 + 1)
         - if !reset.is_empty() { 9 } else { 0 }
         - if !pace.is_empty() { 16 } else { 0 })
     .clamp(6, 72);
@@ -1103,15 +1152,15 @@ fn limit_row(
         x,
         y,
         bw,
-        l.percent,
+        meter.fill,
         p.rule,
         true,
-        l.elapsed,
+        meter.marker,
         p,
         |i, cells| {
             if hot {
                 p.hot
-            } else if ahead {
+            } else if meter.ahead {
                 mix(ramp(p, terminal::along(0.4, 0.6, i as f64, cells as f64)), p.warn, 0.7)
             } else {
                 ramp(p, terminal::along(0.3, 0.7, i as f64, cells as f64))
@@ -1122,20 +1171,20 @@ fn limit_row(
     x += c.text_bold(
         x,
         y,
-        &format!("{:>4}", format!("{}%", terminal::js_number(terminal::js_round(l.percent * 100.)))),
+        &format!("{:>percent_width$}", meter.percent),
         if hot { p.hot } else { p.fg },
     ) + 1;
     if !reset.is_empty() {
         c.text(x, y, &reset, p.dim);
     }
     if !pace.is_empty() {
-        c.text(x + 9, y, pace, if hot || ahead { p.hot } else { p.dim });
+        c.text(x + 9, y, pace, if hot || meter.ahead { p.hot } else { p.dim });
     }
 }
 
 pub fn draw_extras(c: &mut Canvas, r: Rect, s: &State, p: &Palette) {
     let mut models: Vec<_> = s
-        .usage
+        .usage_providers()
         .iter()
         .flat_map(|u| u.models.iter().map(move |m| (m, family(&m.model, Some(&u.id)))))
         .collect();
@@ -1152,6 +1201,8 @@ pub fn draw_extras(c: &mut Canvas, r: Rect, s: &State, p: &Palette) {
         y += pulse(c, r.x, y, r.w, (pulse_room - 4).min(8), s, p);
     }
     if model_rows > 0 && r.y + r.h - y >= 3 {
+        let t3_usage = s.uses_daily_usage();
+        let source = s.usage_source();
         section(
             c,
             r.x,
@@ -1159,11 +1210,12 @@ pub fn draw_extras(c: &mut Canvas, r: Rect, s: &State, p: &Palette) {
             r.w,
             "MODELS TODAY",
             p,
-            "Omarchy usage records",
+            source,
             p.dim,
         );
         y += 1;
         let max = models[0].0.tokens;
+        let label_limit = if t3_usage { (r.w / 3).min(48) } else { 22 };
         let label_w = (models
             .iter()
             .take(model_rows)
@@ -1171,7 +1223,7 @@ pub fn draw_extras(c: &mut Canvas, r: Rect, s: &State, p: &Palette) {
             .max()
             .unwrap_or(0)
             + 1)
-        .min(22);
+        .min(label_limit);
         for (m, fam) in models
             .into_iter()
             .take(model_rows.min((r.y + r.h - y).max(0) as usize))
@@ -1580,5 +1632,59 @@ pub fn window_length(label: &str) -> Option<f64> {
         Some(2_592_000_000.)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{source::DailyUsage, ui};
+    use std::sync::Arc;
+
+    #[test]
+    fn daily_usage_limits_show_remaining_in_both_layouts() {
+        let now = 10_000_000.;
+        let window = 18_000_000.;
+        let session = Limit {
+            label: "5-hour".into(),
+            percent: 0.375,
+            window_ms: Some(window),
+            resets_at: Some(now + window * 0.7),
+            elapsed: Some(0.01),
+            ..Limit::default()
+        };
+        let meter = LimitMeter::new(&session, now, true);
+        assert_eq!(meter.fill, 0.63);
+        assert!((meter.marker.unwrap() - 0.7).abs() < 1e-9);
+        assert!(meter.ahead);
+        let provider = Provider {
+            id: "codex".into(),
+            name: "Codex".into(),
+            limits: vec![session, Limit {
+                label: "Weekly".into(),
+                percent: 0.17,
+                ..Limit::default()
+            }],
+            ..Provider::default()
+        };
+        let mut state = State::new(model::Snapshot { at: now, ..model::Snapshot::default() });
+        state.demo = false;
+        state.usage.clear();
+        state.daily_usage = Some(Arc::new(DailyUsage {
+            providers: vec![provider.clone()],
+            source: "T3 Usage",
+        }));
+        let draw = |state: &State, w, h| {
+            ui::draw_grid(state, w, h, &state.palette).0.cells.iter().map(|cell| cell.ch).collect::<String>()
+        };
+        let full = draw(&state, 232, 52);
+        assert!(full.contains("63% left"));
+        assert!(full.contains("83% left"));
+        assert!(full.contains("marks time left"));
+        assert!(draw(&state, 100, 30).contains("63% left"));
+        state.usage = vec![provider];
+        let original = draw(&state, 232, 52);
+        assert!(original.contains("38%"));
+        assert!(original.contains("marks time elapsed"));
     }
 }
