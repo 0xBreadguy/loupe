@@ -11,6 +11,12 @@ otherwise your default terminal through `xdg-terminal-exec`, otherwise
 it's already open with its app id, which foot always sets and
 `xdg-terminal-exec` sets when your terminal supports it.
 
+On Windows, `loupe --tray` runs a lightweight notification-area icon backed by
+the read-only status watcher: left-click lists threads that need you or are
+running (click a thread to open it in T3 Code), right-click lets you watch a
+running thread for completion, and Windows notifications fire when a thread
+starts asking for input or a watched thread finishes.
+
 ## Keys, marks and options
 
 One set of keys works on every screen: the dashboard, Insights, Storage,
@@ -152,6 +158,7 @@ Options:
 | `--once` | print a plain-text snapshot and exit |
 | `--status` | print the one-line JSON the bar widget reads; `--watch` prints a new line whenever it changes |
 | `--window` | open the dashboard in its own terminal window, or focus it (the installed command only) |
+| `--tray` | watch T3 status and alerts from the Windows notification area (Windows only) |
 | `--db PATH` | read T3's database from `PATH` |
 | `--demo` | made-up agents and usage instead of yours |
 | `--interval SECONDS` | how often the dashboard rereads T3, 0.5 or more (default 2) |

@@ -1,5 +1,48 @@
 //! Win32 console records and VT output. Both a classic console and a ConPTY session expose
 //! console handles to the application.
+mod tray;
+pub use tray::run_tray;
+
+/// Launch the interactive dashboard window, matching `install.ps1`'s `--window` path when
+/// installed alongside `loupe-launch.ps1`, and falling back to Windows Terminal or the current
+/// executable otherwise.
+pub(crate) fn open_dashboard(args: &[std::ffi::OsString]) -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(launcher) = exe
+            .parent()
+            .map(|dir| dir.join("loupe-launch.ps1"))
+            .filter(|path| path.is_file())
+        {
+            let mut cmd = std::process::Command::new("powershell.exe");
+            cmd.creation_flags(CREATE_NO_WINDOW)
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(&launcher)
+                .arg("--window")
+                .args(args);
+            if cmd.spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        let mut wt = std::process::Command::new("wt.exe");
+        wt.args(["-w", "loupe", "new-tab", "--title", "Loupe"])
+            .arg(&exe)
+            .args(args);
+        if wt.spawn().is_ok() {
+            return Ok(());
+        }
+        std::process::Command::new(&exe).args(args).spawn()?;
+        return Ok(());
+    }
+    std::process::Command::new("wt.exe")
+        .args(["-w", "loupe", "new-tab", "--title", "Loupe", "loupe"])
+        .args(args)
+        .spawn()?;
+    Ok(())
+}
+
 use super::{Ready, Signals};
 use crate::{ENTER_TERM, GRAPHEME_OFF, LEAVE_TERM, THEME_MODE_OFF};
 use std::{
