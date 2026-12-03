@@ -217,8 +217,11 @@ writes to it, and it makes no network connections.
   Both resolve `t3` only from trusted `PATH` directories, suppress desktop
   auto-open over SSH (including X11 forwarding), never run in `--demo` or with
   an explicit `--db`, and leave Loupe's database reader strictly read-only.
-- **Usage limits:** read from Omarchy's agent usage records in
-  `~/.local/state/omarchy/agents/usage/`, if they exist.
+- **Usage limits and tokens today:** read from Omarchy's agent usage records in
+  `~/.local/state/omarchy/agents/usage/`, if they exist. When those files are
+  absent, `TOKENS TODAY` and `MODELS TODAY` fall back to today's completed
+  `provider_turns` in T3's read-only database (indexed to threads updated today
+  and cached while the database version is unchanged).
 - **Themes:** it reads the theme it's told to use, once a second so edits
   show: its own files in `~/.config/loupe/themes/`, and on Omarchy the live
   theme in `~/.local/state/omarchy/current/theme/` (`colors.toml`,

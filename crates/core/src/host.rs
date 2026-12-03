@@ -56,6 +56,11 @@ pub struct Host {
     /// Whether opening external `t3code://` links is allowed for this host.
     /// Disabled for explicit `--db` snapshots so untrusted databases cannot trigger desktop handlers.
     pub allow_open: bool,
+    /// Fall back to today's T3 completed-turn token totals when Omarchy usage files are absent.
+    /// Off under `LOUPE_NO_THEMES`, `--demo`, replays, and tests.
+    pub daily_usage_fallback: bool,
+    omarchy_usage: Vec<overview::Provider>,
+    turn_usage: Option<std::sync::Arc<source::DailyUsage>>,
     telemetry_worker: Option<TelemetryWorker>,
     last_headroom: f64,
     last_telemetry: f64,
@@ -102,6 +107,9 @@ impl Host {
             headroom_inject: None,
             watch_telemetry: false,
             allow_open: true,
+            daily_usage_fallback: false,
+            omarchy_usage: Vec::new(),
+            turn_usage: None,
             telemetry_worker: None,
             last_headroom: -1e9,
             last_telemetry: -1e9,
@@ -112,6 +120,10 @@ impl Host {
     pub fn with_live_reader(mut self, reader: live::Reader) -> Self {
         self.initial_reader = Some(reader);
         self
+    }
+    /// Seed today's T3 turn totals read during initial launch.
+    pub fn set_daily_usage(&mut self, usage: Option<std::sync::Arc<source::DailyUsage>>) {
+        self.turn_usage = usage;
     }
     /// Take the pre-warmed live reader if one was attached during launch.
     pub fn take_live_reader(&mut self) -> Option<live::Reader> {
@@ -177,18 +189,18 @@ pub fn start_live(h: &mut Host, interval: f64, wake: impl Fn() + Send + 'static)
     }
     if let Some(path) = &h.db {
         let interval = Duration::from_secs_f64(interval.max(0.5));
-        h.live = Some(match h.initial_reader.take() {
-            Some(reader) => live::spawn_with_reader(path, reader, interval, move || {
+        let initial = h.initial_reader.take();
+        h.live = Some(live::spawn_dashboard(
+            path,
+            initial,
+            interval,
+            h.daily_usage_fallback,
+            move || {
                 if let Ok(f) = wake.lock() {
                     f();
                 }
-            }),
-            None => live::spawn(path, interval, move || {
-                if let Ok(f) = wake.lock() {
-                    f();
-                }
-            }),
-        });
+            },
+        ));
     }
 }
 
@@ -330,8 +342,39 @@ fn same_agents(a: &[std::sync::Arc<model::Agent>], b: &[std::sync::Arc<model::Ag
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
 }
 
+fn same_usage(a: &[overview::Provider], b: &[overview::Provider]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.bit_eq(y))
+}
+
+/// Apply Omarchy usage when present, otherwise fall back to T3's daily turn totals.
+fn apply_usage(s: &mut State, h: &Host) -> bool {
+    let (next, source): (&[overview::Provider], Option<&'static str>) = if !h.omarchy_usage.is_empty() {
+        (&h.omarchy_usage, None)
+    } else if let Some(daily) = &h.turn_usage {
+        (&daily.providers, Some(daily.source))
+    } else {
+        (&[], None)
+    };
+    if same_usage(&s.usage, next) && s.usage_source == source {
+        return false;
+    }
+    s.usage = next.to_vec();
+    s.usage_source = source;
+    true
+}
+
+/// Read initial Omarchy usage (if configured) and apply the active usage source before the first paint.
+pub fn init_usage(s: &mut State, h: &mut Host) {
+    if let Some(path) = &h.usage {
+        h.omarchy_usage = integration::usage(path, s.now);
+        apply_usage(s, h);
+    } else if h.turn_usage.is_some() {
+        apply_usage(s, h);
+    }
+}
+
 /// Takes what the background reader finished, if anything. Returns whether the state changed.
-fn accept(s: &mut State, result: Result<live::Update, source::SourceError>) -> bool {
+fn accept(s: &mut State, h: &mut Host, result: Result<live::Update, source::SourceError>) -> bool {
     match result {
         // Nothing changed since the reader's last poll. That is only nothing new for the
         // state if it already shows that snapshot: an update that arrived while paused may
@@ -341,10 +384,11 @@ fn accept(s: &mut State, result: Result<live::Update, source::SourceError>) -> b
                 && s.error.is_none()
                 && same_agents(&s.snap.agents, &update.snapshot.agents) =>
         {
-            false
+            update_turn_usage(s, h, update.daily_usage)
         }
         Ok(update) => {
             s.apply(update.snapshot, &update.changed);
+            update_turn_usage(s, h, update.daily_usage);
             true
         }
         Err(e) => {
@@ -354,6 +398,24 @@ fn accept(s: &mut State, result: Result<live::Update, source::SourceError>) -> b
             true
         }
     }
+}
+
+fn update_turn_usage(
+    s: &mut State,
+    h: &mut Host,
+    daily_usage: Option<std::sync::Arc<source::DailyUsage>>,
+) -> bool {
+    let Some(daily) = daily_usage else {
+        return false;
+    };
+    if h.turn_usage
+        .as_ref()
+        .is_some_and(|prev| std::sync::Arc::ptr_eq(prev, &daily))
+    {
+        return false;
+    }
+    h.turn_usage = Some(daily);
+    apply_usage(s, h)
 }
 
 pub fn data_refresh(s: &mut State, h: &Host) {
@@ -584,14 +646,10 @@ pub fn poll_host(s: &mut State, time: f64, clock: &mut impl Clock, h: &mut Host)
     if !s.help {
         s.now = at;
     }
-    if let Some(reader) = &h.live {
-        // While paused the newest snapshot stays in the mailbox and is shown on resume.
-        if !s.paused {
-            if let Some(result) = reader.take() {
-                changed |= accept(s, result);
-            }
-        }
-    } else if (h.db.is_some() || !h.fixed)
+    if let Some(result) = h.live.as_ref().and_then(|reader| (!s.paused).then(|| reader.take()).flatten()) {
+        changed |= accept(s, h, result);
+    } else if h.live.is_none()
+        && (h.db.is_some() || !h.fixed)
         && time - h.last_poll
             >= if h.db.is_some() {
                 s.interval
@@ -612,10 +670,11 @@ pub fn poll_host(s: &mut State, time: f64, clock: &mut impl Clock, h: &mut Host)
     if time - h.last_usage >= 5. {
         h.last_usage = time;
         if let Some(path) = &h.usage {
-            s.usage = integration::usage(path, s.now);
-            changed = true;
+            h.omarchy_usage = integration::usage(path, s.now);
+            changed |= apply_usage(s, h);
         } else if s.demo && !h.fixed {
             s.usage = overview::demo_usage_at(s.now, h.epoch);
+            s.usage_source = None;
         }
     }
     if time - h.last_config >= 1. {
@@ -712,6 +771,9 @@ mod tests {
             headroom_inject: None,
             watch_telemetry: false,
             allow_open: true,
+            daily_usage_fallback: false,
+            omarchy_usage: Vec::new(),
+            turn_usage: None,
             telemetry_worker: None,
             last_headroom: -1e9,
             last_telemetry: -1e9,
@@ -952,5 +1014,45 @@ mod tests {
         open_selected(&mut s, &h);
         assert_eq!(s.notice.as_deref(), Some("Cannot open in T3 when viewing --db"));
         assert!(s.notice_error);
+    }
+
+    #[test]
+    fn omarchy_usage_takes_precedence_over_t3_turn_totals() {
+        let mut s = state(vec![]);
+        s.demo = false;
+        s.usage.clear();
+        let mut h = Host::new(None, None, None, true, 0.0);
+        let turns = std::sync::Arc::new(source::DailyUsage {
+            providers: vec![overview::Provider {
+                id: "codex".into(),
+                name: "codex".into(),
+                today: 1200.,
+                ..overview::Provider::default()
+            }],
+            source: source::daily_usage::SOURCE_LABEL,
+        });
+        h.set_daily_usage(Some(turns));
+        assert!(apply_usage(&mut s, &h));
+        assert_eq!(s.usage.len(), 1);
+        assert_eq!(s.usage[0].today, 1200.);
+        assert_eq!(s.usage_source, Some(source::daily_usage::SOURCE_LABEL));
+
+        // Omarchy records replace the T3 fallback when present.
+        h.omarchy_usage = vec![overview::Provider {
+            id: "claude".into(),
+            name: "claude".into(),
+            today: 5000.,
+            ..overview::Provider::default()
+        }];
+        assert!(apply_usage(&mut s, &h));
+        assert_eq!(s.usage.len(), 1);
+        assert_eq!(s.usage[0].id, "claude");
+        assert_eq!(s.usage_source, None);
+
+        // Clearing Omarchy usage falls back to T3 turns again.
+        h.omarchy_usage.clear();
+        assert!(apply_usage(&mut s, &h));
+        assert_eq!(s.usage[0].id, "codex");
+        assert_eq!(s.usage_source, Some(source::daily_usage::SOURCE_LABEL));
     }
 }
