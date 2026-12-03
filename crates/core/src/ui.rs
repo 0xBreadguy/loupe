@@ -366,6 +366,7 @@ struct TopKey {
     scope: String,
     window_index: usize,
     usage: Vec<overview::Provider>,
+    usage_source: Option<&'static str>,
     acked: std::collections::HashSet<String>,
     /// The waiting-request label shortens paths under the home folder.
     home: String,
@@ -388,6 +389,7 @@ impl TopKey {
             scope: s.scope.clone(),
             window_index: s.window_index,
             usage: s.usage.clone(),
+            usage_source: s.usage_source,
             acked: s.acked.clone(),
             home: s.home.clone(),
         }
@@ -409,6 +411,7 @@ impl TopKey {
             && self.window_index == s.window_index
             && self.usage.len() == s.usage.len()
             && self.usage.iter().zip(&s.usage).all(|(a, b)| a.bit_eq(b))
+            && self.usage_source == s.usage_source
             && self.acked == s.acked
             && self.home == s.home
     }

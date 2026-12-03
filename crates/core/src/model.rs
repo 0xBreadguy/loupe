@@ -1992,6 +1992,8 @@ pub struct State {
     pub help: bool,
     pub help_scroll: usize,
     pub usage: Vec<crate::overview::Provider>,
+    /// Label for `MODELS TODAY` when `usage` comes from T3's turns instead of Omarchy.
+    pub usage_source: Option<&'static str>,
     pub demo: bool,
     pub interval: f64,
     pub fx: bool,
@@ -2066,6 +2068,7 @@ impl State {
             help: false,
             help_scroll: 0,
             usage: crate::overview::demo_usage(now),
+            usage_source: None,
             demo: true,
             interval: 2.,
             fx: false,
