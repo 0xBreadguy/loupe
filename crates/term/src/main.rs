@@ -1219,14 +1219,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         let args: Vec<String> = std::env::args().skip(1).collect();
-        let Ok(Command::Interactive {
-            database,
-            interval,
-            calm,
-            theme: flag,
-        }) = product::parse(&args)
-        else {
-            unreachable!("product::headless answers every other command");
+        let (database, interval, calm, flag) = match product::parse(&args) {
+            Ok(Command::Tray { database }) => {
+                #[cfg(windows)]
+                {
+                    let Database::Path { path, origin } = database else {
+                        return Err("--tray watches T3's database, not --demo".into());
+                    };
+                    return Ok(platform::run_tray(&path, origin != Origin::Db)?);
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = database;
+                    return Err("--tray is available on Windows".into());
+                }
+            }
+            Ok(Command::Interactive {
+                database,
+                interval,
+                calm,
+                theme: flag,
+            }) => (database, interval, calm, flag),
+            _ => unreachable!("product::headless answers every other command"),
         };
         #[cfg(unix)]
         product::ensure_terminal();
