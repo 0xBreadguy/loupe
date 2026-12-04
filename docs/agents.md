@@ -149,3 +149,5 @@ the content of files. It can say that a command failed and with which exit
 code, but not why. It can say a task took 40 minutes, but not whether the
 result was any good. Judge quality from the work itself, and use Loupe for the
 when, how long and how often.
+
+<!-- lane probe: a docs-only change; this PR is closed unmerged -->
