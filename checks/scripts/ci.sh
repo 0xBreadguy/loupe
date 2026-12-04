@@ -7,13 +7,13 @@
 #   checks/scripts/ci.sh --report FILE     also write one JSON line per check to FILE
 #   checks/scripts/ci.sh --list            print "group<TAB>check" for every check and run nothing
 #
-# Groups: static, harness, tests, engine, grid-widths, grid-states, caps, tmux.
+# Groups: static, harness, golden, tests, engine, grid-widths, grid-states, caps, tmux.
 # CI (.github/workflows/test.yml) runs each group in a job of its own, and its Check job compares
 # the reports with --list, so a check added here cannot be left out of CI. T3_PARITY_SHARD=K/N
 # runs one part of the tmux group's cases (checks/scripts/terminal-parity.ts says how they split).
 set -euo pipefail
 
-all_groups=(static harness tests engine grid-widths grid-states caps tmux)
+all_groups=(static harness golden tests engine grid-widths grid-states caps tmux)
 groups=() prebuilt=0 report='' list=0
 while (($#)); do
   case $1 in
@@ -144,7 +144,7 @@ check harness 'Prose ask counts' env CARGO_TARGET_DIR="$harness_target" checks/s
 if [[ $(uname -s) == Linux ]]; then
   check harness 'Linux storage inventory against independent metadata walk' env CARGO_TARGET_DIR="$harness_target" checks/scripts/storage-walker.sh
 fi
-check tests 'Recorded fixtures without generated inputs' golden_tests
+check golden 'Recorded fixtures without generated inputs' golden_tests
 
 if ((!list)) && any_selected tests engine grid-widths grid-states caps tmux; then
   step 'Generate fixtures' node_gate fixtures.ts

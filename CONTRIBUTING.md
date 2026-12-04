@@ -63,7 +63,7 @@ checks/scripts/ci.sh
 
 This is the Linux workspace and parity suite. It installs the reference app’s packages, builds the workspace, generates synthetic inputs and runs the comparisons. It also checks the report readers, the two reports sharing one cache, ask counts and privacy, the Linux storage inventory, and the dashboard and bar widget tests. It needs Node.js 26.4 or later with `npm`, Python 3, and `tmux`.
 
-Its checks are in groups: `static`, `harness`, `tests`, `engine`, `grid-widths`, `grid-states`, `caps` and `tmux`. `ci.sh --list` names every check and its group, and `ci.sh --group NAME` runs one group (repeat it for several). CI runs each group in a job of its own, side by side, and its required `Check` job fails unless every check the list names passed, so a check added to `ci.sh` cannot be left out of CI. `T3_PARITY_SHARD=K/N` runs one part of the tmux comparison; `T3_PARITY_FILTER=TEXT` runs the cases whose label contains TEXT.
+Its checks are in groups: `static`, `harness`, `golden`, `tests`, `engine`, `grid-widths`, `grid-states`, `caps` and `tmux`. `ci.sh --list` names every check and its group, and `ci.sh --group NAME` runs one group (repeat it for several). CI runs each group in a job of its own, side by side, and its required `Check` job fails unless every check the list names passed, so a check added to `ci.sh` cannot be left out of CI. `T3_PARITY_SHARD=K/N` runs one part of the tmux comparison; `T3_PARITY_FILTER=TEXT` runs the cases whose label contains TEXT.
 
 What it compares, each on the same input for both programs:
 

@@ -39,6 +39,7 @@ JOBS = {
 GROUPS = {
     "static": "always",
     "harness": "gates",
+    "golden": "rust",
     "tests": "rust",
     "engine": "gates",
     "grid-widths": "gates",
@@ -137,7 +138,7 @@ def load(reports_dir):
 
 
 def self_test():
-    listed = [("static", "Lint"), ("harness", "Counts"), ("tests", "Rust tests"), ("engine", "Parity"),
+    listed = [("static", "Lint"), ("harness", "Counts"), ("golden", "Recorded"), ("tests", "Rust tests"), ("engine", "Parity"),
               ("grid-widths", "Widths"), ("grid-states", "States"), ("caps", "Caps"), TMUX_CHECK]
 
     def needs(rust, gates, macos=False, **override):
@@ -162,11 +163,11 @@ def self_test():
     cases = [
         ("a full run passes", needs(True, True), False, lines(every), tmux, True),
         ("a docs-only run passes", needs(False, False), False, lines({"static"}), [], True),
-        ("a gates-only run passes", needs(False, True), False, lines(every - {"tests"}), tmux, True),
+        ("a gates-only run passes", needs(False, True), False, lines(every - {"golden", "tests"}), tmux, True),
         ("macOS counts when expected", needs(True, True, macos=True), True, lines(every), tmux, True),
         ("a failed job fails", needs(True, True, gate="failure"), False, lines(every), tmux, False),
         ("a cancelled job fails", needs(True, True, windows_test="cancelled"), False, lines(every), tmux, False),
-        ("a job skipped with its lane on fails", needs(True, True, tests="skipped"), False, lines(every - {"tests"}), tmux, False),
+        ("a job skipped with its lane on fails", needs(True, True, tests="skipped"), False, lines(every - {"golden", "tests"}), tmux, False),
         ("a job run with its lane off fails", needs(False, False, build="success"), False, lines({"static"}), [], False),
         ("macOS skipped when expected fails", needs(True, True, macos=False), True, lines(every), tmux, False),
         ("a failed changes job fails", needs(True, True, changes="failure"), False, lines(every), tmux, False),

@@ -2,7 +2,7 @@ name: test
 
 # One required check, `Check`, at the end. Everything before it runs side by side:
 #
-#   changes ──┬── harness, tests, windows-cross, windows-build ── windows-test ×3
+#   changes ──┬── harness, tests ×2, windows-cross, windows-build ── windows-test ×4
 #             └── build ── gate: engine, grid-widths, grid-states, caps, tmux ×3
 #   static, windows-installer and (on main) macos start at once.
 #
@@ -192,15 +192,22 @@ jobs:
           overwrite: true
           retention-days: 7
 
-  # The Rust tests. The recorded-fixture tests run first, before any input is generated.
+  # The Rust tests, in two jobs. `golden` replays the recorded fixtures in a checkout where no
+  # input has been generated, which shows they need none; `tests` runs every other test target.
   tests:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [golden, tests]
+    name: tests (${{ matrix.group }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - if: matrix.group == 'tests'
+        uses: actions/setup-node@v7
         with:
           node-version: 26
           cache: npm
@@ -208,23 +215,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: linux-tests
+          shared-key: linux-${{ matrix.group }}
       # Without tmux the real-terminal replay says SKIPPED and passes.
       - name: tmux
+        if: matrix.group == 'golden'
         run: |
           command -v tmux >/dev/null || { sudo apt-get update && sudo apt-get install -y tmux; }
           tmux -V
-      - run: checks/scripts/ci.sh --group tests --report ci-report.jsonl
+      - run: checks/scripts/ci.sh --group "${{ matrix.group }}" --report ci-report.jsonl
       - if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: ci-report-tests
+          name: ci-report-${{ matrix.group }}
           path: ci-report.jsonl
           if-no-files-found: ignore
           overwrite: true
           retention-days: 7
 
-  # Native Windows: compile the tests once as a nextest archive, then run it in three parts.
+  # Native Windows: compile the tests once as a nextest archive, then run it in four parts.
   windows-build:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
@@ -278,8 +286,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3]
-    name: windows-test (${{ matrix.part }}/3)
+        part: [1, 2, 3, 4]
+    name: windows-test (${{ matrix.part }}/4)
     runs-on: windows-latest
     timeout-minutes: 25
     defaults:
@@ -299,10 +307,11 @@ jobs:
         run: |
           tar -xf windows-tests.tar
           test "$(cat build-path)" = "$(pwd -W)"
-      - name: Run part ${{ matrix.part }} of 3
+      # nextest deals tests to parts by count, not time; four parts keep the slowest near the rest.
+      - name: Run part ${{ matrix.part }} of 4
         run: |
           cargo-nextest nextest run --archive-file loupe-tests.tar.zst --extract-to . --extract-overwrite \
-            --workspace-remap . --profile ci --partition "slice:${{ matrix.part }}/3" --no-tests fail
+            --workspace-remap . --profile ci --partition "slice:${{ matrix.part }}/4" --no-tests fail
       - if: always()
         uses: actions/upload-artifact@v7
         with:
