@@ -643,6 +643,10 @@ fn draw_kpis(
                 }
             } else if today == 0. {
                 "none yet today".into()
+            } else if s.usage_source.is_some() {
+                // Name the source on the tile itself: MODELS TODAY, which also names it, is
+                // not drawn in every layout.
+                "from T3 turns".into()
             } else {
                 String::new()
             },
