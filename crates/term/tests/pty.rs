@@ -847,10 +847,16 @@ fn storage_demo_opens_rescans_and_returns_through_the_product_entry() {
     pty.wait_syncs(1);
     pty.send(b"?");
     pty.wait_for(b"storage: disk use by project and thread", 1);
-    // While help is open every key goes to it: close it, then `s` opens Storage.
+    // While help is open every key goes to it: close it, then `s` opens Storage. Escape and `s`
+    // must reach the presenter in separate reads, or the parser reads Alt-s. A pause is not
+    // enough: macOS's pty buffer is small, so a presenter still writing the help frame blocks
+    // until it is read and then reads both keys at once. Wait for the help frame to finish, then
+    // for the frame that closes help.
+    let help = pty.buf.windows(7).rposition(|w| w == b"storage").unwrap();
+    pty.wait_syncs(sync_ends(&pty.buf[..help]) + 1);
+    let shown = sync_ends(&pty.buf);
     pty.send(b"\x1b");
-    // Apart, or the parser reads Alt-s.
-    std::thread::sleep(Duration::from_millis(150));
+    pty.wait_syncs(shown + 1);
     pty.send(b"s");
     pty.wait_for(b"folders \xc2\xb7 scan", 1);
     // Made-up settings: every auto-delete setting off, one project with its own rule.
