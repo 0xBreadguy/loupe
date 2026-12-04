@@ -10,7 +10,8 @@ It passes only when all three hold:
    unexplained skipped job fails it, and so does a job this file does not know about.
 2. Every check `checks/scripts/ci.sh --list` names for the lanes that were on passed, exactly
    once (the tmux check once per part), and nothing ran that the list does not name.
-3. The parts of the tmux parity check ran every planned case exactly once between them.
+3. The parts of the tmux parity check ran every planned case exactly once between them, and the
+   parts of the Windows tests ran every test the build listed exactly once between them.
 
 Standard library only.
 """
@@ -50,8 +51,10 @@ GROUPS = {
 TMUX_CHECK = ("tmux", "Real terminal parity (tmux)")
 
 
-def judge(needs, macos, listed, report_lines, tmux_reports):
-    """A list of problems; empty means the run passed."""
+def judge(needs, macos, listed, report_lines, tmux_reports, windows=None):
+    """A list of problems; empty means the run passed. `windows` is (inventory, parts): the tests
+    the Windows build listed as (binary, test) pairs, or None if it sent no list, and for each
+    part its (binary, test, outcome) rows from JUnit."""
     problems = []
     if set(needs) != set(JOBS):
         for job in sorted(set(needs) - set(JOBS)):
@@ -73,7 +76,13 @@ def judge(needs, macos, listed, report_lines, tmux_reports):
         elif not on[lane] and result != "skipped":
             problems.append(f"{job}: {result}, but its lane ({lane}) was off, so it should have been skipped")
 
-    # 2. Every listed check, for the lanes that were on.
+    # 2. Every listed check, for the lanes that were on, and at least one check from each group
+    # that was on: an empty or shrunken listing must not pass for a complete one.
+    if not listed:
+        problems.append("ci.sh --list named no checks")
+    for group, lane in GROUPS.items():
+        if on[lane] and not any(g == group for g, _ in listed):
+            problems.append(f"ci.sh lists no check in group {group}, and its lane ({lane}) was on")
     expected = {}
     for group, check in listed:
         if group not in GROUPS:
@@ -123,7 +132,52 @@ def judge(needs, macos, listed, report_lines, tmux_reports):
             for r in tmux_reports:
                 if r.get("differences") or r.get("errors"):
                     problems.append(f"tmux part {r.get('shard')}: {r.get('differences')} difference(s), {r.get('errors')} error(s)")
+
+    # 4. The Windows parts add up to the build's list of tests.
+    inventory, parts = windows if windows else (None, [])
+    if on["rust"]:
+        if not inventory:
+            problems.append("no list of Windows tests from windows-build")
+        else:
+            ran = [(binary, name) for part in parts for binary, name, _ in part]
+            failed = sorted(f"{b}::{n} ({o})" for part in parts for b, n, o in part if o != "pass")
+            missing = sorted(set(inventory) - set(ran))
+            extra = sorted(set(ran) - set(inventory))
+            twice = sorted({f"{b}::{n}" for b, n in ran if ran.count((b, n)) > 1})
+            if missing:
+                problems.append(f"{len(missing)} Windows test(s) never ran, e.g. {'; '.join(f'{b}::{n}' for b, n in missing[:5])}")
+            if extra:
+                problems.append(f"{len(extra)} Windows test(s) ran that the build did not list, e.g. {'; '.join(f'{b}::{n}' for b, n in extra[:5])}")
+            if twice:
+                problems.append(f"Windows tests ran more than once: {twice[:5]}")
+            if failed:
+                problems.append(f"Windows tests did not pass: {failed[:5]}")
+    elif parts:
+        problems.append("Windows test results arrived with the Rust lane off")
     return problems
+
+
+def windows_inventory(path):
+    """The tests a `cargo nextest list --message-format json` run would execute: (binary, test)."""
+    with open(path, encoding="utf-8") as f:
+        listing = json.load(f)
+    return sorted((binary, name)
+                  for binary, suite in listing.get("rust-suites", {}).items()
+                  for name, case in suite.get("testcases", {}).items()
+                  if not case.get("ignored") and (case.get("filter-match") or {}).get("status") == "matches")
+
+
+def junit_rows(path):
+    """(binary, test, outcome) for each test case in a nextest JUnit file."""
+    import xml.etree.ElementTree as ET
+    rows = []
+    for case in ET.parse(path).getroot().iter("testcase"):
+        tags = {child.tag for child in case}
+        if "skipped" in tags:
+            continue
+        outcome = "fail" if tags & {"failure", "error", "flakyFailure", "rerunFailure"} else "pass"
+        rows.append((case.get("classname"), case.get("name"), outcome))
+    return rows
 
 
 def load(reports_dir):
@@ -134,7 +188,10 @@ def load(reports_dir):
     for path in sorted(glob.glob(os.path.join(reports_dir, "**", "tmux-*.json"), recursive=True)):
         with open(path, encoding="utf-8") as f:
             tmux.append(json.load(f))
-    return lines, tmux
+    inventories = glob.glob(os.path.join(reports_dir, "**", "windows-inventory.json"), recursive=True)
+    inventory = windows_inventory(inventories[0]) if len(inventories) == 1 else None
+    parts = [junit_rows(path) for path in sorted(glob.glob(os.path.join(reports_dir, "**", "windows-junit-*.xml"), recursive=True))]
+    return lines, tmux, (inventory, parts)
 
 
 def self_test():
@@ -160,39 +217,52 @@ def self_test():
         return out
 
     every = set(GROUPS)
+    inventory = [("core::a", "t1"), ("core::a", "t2"), ("term::b", "t3")]
+    win = (inventory, [[("core::a", "t1", "pass"), ("term::b", "t3", "pass")], [("core::a", "t2", "pass")]])
+    nowin = (None, [])
+    # (what, needs, macos, listing, report lines, tmux reports, windows, should pass)
     cases = [
-        ("a full run passes", needs(True, True), False, lines(every), tmux, True),
-        ("a docs-only run passes", needs(False, False), False, lines({"static"}), [], True),
-        ("a gates-only run passes", needs(False, True), False, lines(every - {"golden", "tests"}), tmux, True),
-        ("macOS counts when expected", needs(True, True, macos=True), True, lines(every), tmux, True),
-        ("a failed job fails", needs(True, True, gate="failure"), False, lines(every), tmux, False),
-        ("a cancelled job fails", needs(True, True, windows_test="cancelled"), False, lines(every), tmux, False),
-        ("a job skipped with its lane on fails", needs(True, True, tests="skipped"), False, lines(every - {"golden", "tests"}), tmux, False),
-        ("a job run with its lane off fails", needs(False, False, build="success"), False, lines({"static"}), [], False),
-        ("macOS skipped when expected fails", needs(True, True, macos=False), True, lines(every), tmux, False),
-        ("a failed changes job fails", needs(True, True, changes="failure"), False, lines(every), tmux, False),
-        ("a missing check fails", needs(True, True), False, lines(every - {"caps"}), tmux, False),
-        ("a failing check fails", needs(True, True), False, lines(every, status="fail"), tmux, False),
-        ("a check reported twice fails", needs(True, True), False, lines(every) + lines({"engine"}), tmux, False),
-        ("an unlisted check fails", needs(True, True), False, lines(every) + [{"group": "engine", "check": "Old", "status": "pass"}], tmux, False),
-        ("a missing tmux case fails", needs(True, True), False, lines(every), [tmux[0], {**tmux[1], "ran": ["b"]}], False),
-        ("a tmux case run twice fails", needs(True, True), False, lines(every), [tmux[0], {**tmux[1], "ran": ["b", "c", "d"]}], False),
-        ("a missing tmux part fails", needs(True, True), False, lines(every, tmux_parts=1), tmux[:1], False),
-        ("a filtered tmux part fails", needs(True, True), False, lines(every), [tmux[0], {**tmux[1], "filter": "b"}], False),
-        ("a tmux difference fails", needs(True, True), False, lines(every), [tmux[0], {**tmux[1], "differences": 1}], False),
+        ("a full run passes", needs(True, True), False, listed, lines(every), tmux, win, True),
+        ("a docs-only run passes", needs(False, False), False, listed, lines({"static"}), [], nowin, True),
+        ("a gates-only run passes", needs(False, True), False, listed, lines(every - {"golden", "tests"}), tmux, nowin, True),
+        ("a Rust-only run passes", needs(True, False), False, listed, lines({"static", "golden", "tests"}), [], win, True),
+        ("macOS counts when expected", needs(True, True, macos=True), True, listed, lines(every), tmux, win, True),
+        ("a failed job fails", needs(True, True, gate="failure"), False, listed, lines(every), tmux, win, False),
+        ("a cancelled job fails", needs(True, True, windows_test="cancelled"), False, listed, lines(every), tmux, win, False),
+        ("a job skipped with its lane on fails", needs(True, True, tests="skipped"), False, listed, lines(every - {"golden", "tests"}), tmux, win, False),
+        ("a job run with its lane off fails", needs(False, False, build="success"), False, listed, lines({"static"}), [], nowin, False),
+        ("macOS skipped when expected fails", needs(True, True, macos=False), True, listed, lines(every), tmux, win, False),
+        ("a failed changes job fails", needs(True, True, changes="failure"), False, listed, lines(every), tmux, win, False),
+        ("a missing check fails", needs(True, True), False, listed, lines(every - {"caps"}), tmux, win, False),
+        ("a failing check fails", needs(True, True), False, listed, lines(every, status="fail"), tmux, win, False),
+        ("a check reported twice fails", needs(True, True), False, listed, lines(every) + lines({"engine"}), tmux, win, False),
+        ("an unlisted check fails", needs(True, True), False, listed, lines(every) + [{"group": "engine", "check": "Old", "status": "pass"}], tmux, win, False),
+        ("a group gone from listing and reports fails", needs(True, True), False, [c for c in listed if c[0] != "tests"], lines(every - {"tests"}), tmux, win, False),
+        ("an empty listing fails", needs(False, False), False, [], [], [], nowin, False),
+        ("a missing tmux case fails", needs(True, True), False, listed, lines(every), [tmux[0], {**tmux[1], "ran": ["b"]}], win, False),
+        ("a tmux case run twice fails", needs(True, True), False, listed, lines(every), [tmux[0], {**tmux[1], "ran": ["b", "c", "d"]}], win, False),
+        ("a missing tmux part fails", needs(True, True), False, listed, lines(every, tmux_parts=1), tmux[:1], win, False),
+        ("a filtered tmux part fails", needs(True, True), False, listed, lines(every), [tmux[0], {**tmux[1], "filter": "b"}], win, False),
+        ("a tmux difference fails", needs(True, True), False, listed, lines(every), [tmux[0], {**tmux[1], "differences": 1}], win, False),
+        ("a missing Windows part fails", needs(True, True), False, listed, lines(every), tmux, (inventory, win[1][:1]), False),
+        ("a Windows test run twice fails", needs(True, True), False, listed, lines(every), tmux, (inventory, win[1] + [[("core::a", "t2", "pass")]]), False),
+        ("a failed Windows test fails", needs(True, True), False, listed, lines(every), tmux, (inventory, [win[1][0], [("core::a", "t2", "fail")]]), False),
+        ("an unlisted Windows test fails", needs(True, True), False, listed, lines(every), tmux, (inventory, win[1] + [[("core::a", "t9", "pass")]]), False),
+        ("no Windows list fails", needs(True, True), False, listed, lines(every), tmux, (None, win[1]), False),
+        ("Windows results with the lane off fail", needs(False, True), False, listed, lines(every - {"golden", "tests"}), tmux, win, False),
     ]
     unknown = needs(True, True)
     unknown["new-job"] = {"result": "success"}
-    cases.append(("an unknown job fails", unknown, False, lines(every), tmux, False))
+    cases.append(("an unknown job fails", unknown, False, listed, lines(every), tmux, win, False))
     missing = needs(True, True)
     del missing["windows-cross"]
-    cases.append(("a job missing from needs fails", missing, False, lines(every), tmux, False))
+    cases.append(("a job missing from needs fails", missing, False, listed, lines(every), tmux, win, False))
     failures = 0
-    for what, n, macos, rl, tr, want in cases:
-        got = not judge(n, macos, listed, rl, tr)
-        if got != want:
+    for what, n, macos, ls, rl, tr, w, want in cases:
+        problems = judge(n, macos, ls, rl, tr, w)
+        if (not problems) != want:
             failures += 1
-            print(f"ci-check self-test: {what}: got {'pass' if got else 'fail'}: {judge(n, macos, listed, rl, tr)}", file=sys.stderr)
+            print(f"ci-check self-test: {what}: got {'pass' if not problems else 'fail'}: {problems}", file=sys.stderr)
     print(f"ci-check self-test: {len(cases) - failures} of {len(cases)} pass")
     return 1 if failures else 0
 
@@ -207,11 +277,12 @@ def main():
     macos = os.environ.get("MACOS") == "true"
     listing = subprocess.run(["checks/scripts/ci.sh", "--list"], check=True, capture_output=True, text=True).stdout
     listed = [tuple(line.split("\t", 1)) for line in listing.splitlines() if line]
-    report_lines, tmux_reports = load(sys.argv[1])
-    problems = judge(needs, macos, listed, report_lines, tmux_reports)
+    report_lines, tmux_reports, windows = load(sys.argv[1])
+    problems = judge(needs, macos, listed, report_lines, tmux_reports, windows)
     jobs = ", ".join(f"{job} {needs[job]['result']}" for job in sorted(needs))
     print(f"jobs: {jobs}")
-    print(f"checks reported: {len(report_lines)}; tmux parts: {len(tmux_reports)}")
+    print(f"checks reported: {len(report_lines)}; tmux parts: {len(tmux_reports)}; "
+          f"Windows tests listed: {len(windows[0] or [])}, run in {len(windows[1])} part(s): {sum(len(p) for p in windows[1])}")
     for problem in problems:
         print(f"::error::{problem}")
     print("Check passed" if not problems else f"Check failed: {len(problems)} problem(s)")

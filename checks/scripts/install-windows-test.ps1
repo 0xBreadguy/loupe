@@ -107,9 +107,9 @@ function RelativeFiles([string]$RootPath) {
     $out = @()
     foreach ($file in $files) {
         $relative = ($file.FullName.Substring($RootPath.Length).TrimStart('\', '/')) -replace '\\', '/'
-        # PowerShell itself keeps a startup cache under LOCALAPPDATA (StartupProfileData-*), and the
-        # installer runs in a PowerShell whose LOCALAPPDATA is this scratch profile. Not the installer's.
-        if ($relative -like 'AppData/Local/Microsoft/PowerShell/*') {
+        # PowerShell itself keeps a startup cache under LOCALAPPDATA, and the installer runs in a
+        # PowerShell whose LOCALAPPDATA is this scratch profile. That one file is not the installer's.
+        if ($relative -like 'AppData/Local/Microsoft/PowerShell/StartupProfileData-*') {
             continue
         }
         $out += $relative

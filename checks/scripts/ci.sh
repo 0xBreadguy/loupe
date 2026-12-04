@@ -3,7 +3,7 @@
 #
 #   checks/scripts/ci.sh                   everything, one after another: run this before a pull request
 #   checks/scripts/ci.sh --group NAME      only that group; repeat it for several
-#   checks/scripts/ci.sh --prebuilt        use target/release/loupe-term and loupe-core as found, never build them
+#   checks/scripts/ci.sh --prebuilt        use the release loupe-term and loupe-core as found, never build them
 #   checks/scripts/ci.sh --report FILE     also write one JSON line per check to FILE
 #   checks/scripts/ci.sh --list            print "group<TAB>check" for every check and run nothing
 #
@@ -26,11 +26,15 @@ while (($#)); do
   esac
 done
 for group in "${groups[@]}"; do
-  [[ " ${all_groups[*]} " == *" $group "* ]] || { printf 'ci.sh: no group %s; the groups are: %s\n' "$group" "${all_groups[*]}" >&2; exit 2; }
+  known=0
+  for name in "${all_groups[@]}"; do [[ $group == "$name" ]] && known=1; done
+  ((known)) || { printf 'ci.sh: no group %s; the groups are: %s\n' "$group" "${all_groups[*]}" >&2; exit 2; }
 done
 
 cd "$(dirname "$0")/../.."
 [[ -z $report ]] || : > "$report"
+# Where `cargo build --release` puts the two programs.
+release_dir=${CARGO_TARGET_DIR:-$PWD/target}/release
 
 selected() {
   ((${#groups[@]} == 0)) && return 0
@@ -77,7 +81,8 @@ dashboard() { (cd oracle && "$@"); }
 # The integration tests that replay recorded fixtures. In CI they run in a fresh checkout before
 # checks/generated exists, which shows they need no generated input. The other Rust tests run
 # after the fixtures are generated; rest_tests derives their list from Cargo, so a new test file
-# joins one list or the other and is never skipped.
+# joins one list or the other and is never skipped. A command that fails inside a check fails the
+# check: these functions return its status, since `set -e` does not apply inside an `if`.
 golden=(golden golden_status golden_cli golden_semantic golden_behavior golden_fuzz golden_demo golden_cross golden_full_read golden_text golden_terminal)
 golden_tests() {
   local args=() name
@@ -85,20 +90,32 @@ golden_tests() {
   cargo test --release --locked -p loupe-core -p loupe-term "${args[@]}"
 }
 rest_tests() {
-  local args=()
-  mapfile -t args < <(cargo metadata --no-deps --locked --format-version 1 | python3 -c '
+  local meta="$scratch/cargo-metadata.json" targets="$scratch/rust-test-targets" args=()
+  cargo metadata --no-deps --locked --format-version 1 > "$meta" || return
+  # What a plain `cargo test` selects besides libraries, binaries and doc tests: every integration
+  # test, and examples and benches marked `test = true`. Less the recorded-fixture tests.
+  python3 - "$meta" "${golden[@]}" > "$targets" <<'PY' || return
 import json, sys
-golden = set(sys.argv[1:])
-meta = json.load(sys.stdin)
+meta = json.load(open(sys.argv[1]))
+golden = set(sys.argv[2:])
 members = set(meta.get("workspace_default_members") or meta["workspace_members"])
-names = [t["name"] for p in meta["packages"] if p["id"] in members for t in p["targets"] if "test" in t["kind"]]
-missing = golden - set(names)
+targets = [t for p in meta["packages"] if p["id"] in members for t in p["targets"]]
+tests = [t["name"] for t in targets if "test" in t["kind"]]
+missing = golden - set(tests)
 if missing:
-    sys.exit("ci.sh: golden list names no test target: " + ", ".join(sorted(missing)))
-for name in names:
+    sys.exit("ci.sh: the golden list names no test target: " + ", ".join(sorted(missing)))
+if not set(tests) - golden:
+    sys.exit("ci.sh: Cargo lists no integration tests besides the recorded-fixture ones")
+for name in tests:
     if name not in golden:
         print("--test"); print(name)
-' "${golden[@]}")
+for kind in ("example", "bench"):
+    for t in targets:
+        if kind in t["kind"] and t.get("test"):
+            print("--" + kind); print(t["name"])
+PY
+  mapfile -t args < "$targets"
+  ((${#args[@]})) || { echo 'ci.sh: no Rust test targets found' >&2; return 1; }
   cargo test --release --locked --workspace --lib --bins "${args[@]}" &&
     cargo test --release --locked --workspace --doc
 }
@@ -115,7 +132,7 @@ whitespace() {
 
 binaries_ready() {
   local bin
-  for bin in target/release/loupe-term target/release/loupe-core; do
+  for bin in "$release_dir/loupe-term" "$release_dir/loupe-core"; do
     [[ -x $bin ]] || { printf '%s is missing or not executable (--prebuilt never builds it)\n' "$bin" >&2; return 1; }
   done
 }
@@ -151,7 +168,7 @@ if ((!list)) && any_selected tests engine grid-widths grid-states caps tmux; the
 fi
 
 check tests 'Rust tests' rest_tests
-check engine 'Ask privacy and numeric output' env LOUPE_BIN="$PWD/target/release/loupe-term" LOUPE_CORE_BIN="$PWD/target/release/loupe-core" checks/scripts/asks-privacy.sh
+check engine 'Ask privacy and numeric output' env LOUPE_BIN="$release_dir/loupe-term" LOUPE_CORE_BIN="$release_dir/loupe-core" checks/scripts/asks-privacy.sh
 check grid-states 'Grid parity: demo UTC' env TZ=UTC node --experimental-ffi --disable-warning=ExperimentalWarning checks/scripts/grid-parity.ts
 check grid-states 'Grid parity: edge UTC' env TZ=UTC node --experimental-ffi --disable-warning=ExperimentalWarning checks/scripts/grid-parity.ts checks/generated/edge.json
 check grid-states 'Grid parity: hidden characters UTC' env TZ=UTC node --experimental-ffi --disable-warning=ExperimentalWarning checks/scripts/grid-parity.ts checks/fixtures/hidden.json

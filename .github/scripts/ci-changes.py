@@ -32,6 +32,8 @@ NONE = frozenset()
 RULES = [
     # CI itself: a mistake here could hide anything else, so it runs everything.
     (".github/**", ALL, "CI"),
+    # The script every CI job runs its checks through, Rust tests included.
+    ("checks/scripts/ci.sh", ALL, "CI"),
     # What the Rust build and its tests read: the crates, Cargo, the compiled-in themes, the
     # fixtures the crates include or open, and the generated inputs (fixtures.ts builds them from
     # the original app in oracle/).
@@ -102,6 +104,11 @@ def changed_paths():
     return [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
 
 
+def shown(path):
+    """A path for display. Git paths need not be UTF-8; classify the real one, show it escaped."""
+    return path.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace").replace("|", "\\|")
+
+
 def plan(event, paths):
     """(lanes, reason, rows): the lanes on, a one-line reason, and one row per changed path."""
     if event != "pull_request":
@@ -129,7 +136,7 @@ def self_test():
         "oracle/src/view.ts": RUST,
         "checks/scripts/fixtures.ts": RUST,
         "checks/scripts/terminal-parity.ts": GATES,
-        "checks/scripts/ci.sh": GATES,
+        "checks/scripts/ci.sh": ALL,
         "checks/asks-count/src/main.rs": GATES,
         "install.sh": GATES,
         "dashboard/install.sh": GATES,
@@ -159,6 +166,7 @@ def self_test():
         (plan("pull_request", ["README.md", "test/x.js"])[0] == set(), "docs and widget run no lane"),
         (plan("pull_request", ["README.md", "crates/core/src/ui.rs"])[0] == RUST, "lanes add up"),
         (plan("pull_request", ["docs/a.md", "who/knows"])[0] == ALL, "one unknown path runs everything"),
+        (shown(b"docs/caf\xe9.md".decode("utf-8", "surrogateescape")) == "docs/caf\\xe9.md", "a non-UTF-8 path displays escaped"),
     ]
     failures += [f"plan: {what}" for ok, what in checks if not ok]
     for line in failures:
@@ -183,7 +191,7 @@ def main():
     summary = [f"### Lanes: {', '.join(l for l, v in on.items() if v) or 'none'}", "", reason, ""]
     if rows:
         summary += ["| Changed file | Lanes | Why |", "| --- | --- | --- |"]
-        summary += [f"| `{p}` | {', '.join(n) or 'none'} | {why} |" for p, n, why in rows]
+        summary += [f"| `{shown(p)}` | {', '.join(n) or 'none'} | {why} |" for p, n, why in rows]
     text = "\n".join(summary) + "\n"
     print(text)
     if os.environ.get("GITHUB_STEP_SUMMARY"):

@@ -10,8 +10,8 @@ name: test
 # open; pushes and hand-started runs check everything. The groups are the ones in
 # checks/scripts/ci.sh, which still runs all of them, one after another, before a pull request.
 # Check (.github/scripts/ci-check.py) passes only when every job passed or was skipped because
-# its lane was off, every check `ci.sh --list` names passed exactly once, and the tmux parts ran
-# every case between them. A failed job can be re-run on its own: the jobs it needs keep their
+# its lane was off, every check `ci.sh --list` names passed exactly once, the tmux parts ran
+# every case between them, and the Windows parts ran every test the Windows build listed. A failed job can be re-run on its own: the jobs it needs keep their
 # artifacts for seven days.
 
 on:
@@ -68,11 +68,10 @@ jobs:
         run: |
           base=HEAD^1
           if [[ $EVENT == push && -n $BEFORE && $BEFORE != 0000000000000000000000000000000000000000 ]]; then
-            if git fetch --no-tags --depth=1 origin "$BEFORE"; then
-              base=$BEFORE
-            else
-              echo "::warning::could not fetch $BEFORE; checking whitespace in the last commit only"
-            fi
+            # Checking only the last commit would miss whitespace in the others, so a base that
+            # cannot be fetched fails the job.
+            git fetch --no-tags --depth=1 origin "$BEFORE" || { echo "::error::cannot fetch $BEFORE, the commit this push started from"; exit 1; }
+            base=$BEFORE
           fi
           echo "CI_DIFF_BASE=$(git rev-parse "$base")" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v7
@@ -87,7 +86,7 @@ jobs:
         with:
           name: ci-report-static
           path: ci-report.jsonl
-          if-no-files-found: ignore
+          if-no-files-found: error
           overwrite: true
           retention-days: 7
 
@@ -106,7 +105,7 @@ jobs:
         with:
           name: ci-report-harness
           path: ci-report.jsonl
-          if-no-files-found: ignore
+          if-no-files-found: error
           overwrite: true
           retention-days: 7
 
@@ -188,7 +187,7 @@ jobs:
           path: |
             ci-report.jsonl
             tmux-report.json
-          if-no-files-found: ignore
+          if-no-files-found: error
           overwrite: true
           retention-days: 7
 
@@ -228,7 +227,7 @@ jobs:
         with:
           name: ci-report-${{ matrix.group }}
           path: ci-report.jsonl
-          if-no-files-found: ignore
+          if-no-files-found: error
           overwrite: true
           retention-days: 7
 
@@ -267,9 +266,11 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest@0.9.152
-      - name: Build the test archive
+      - name: Build the test archive, and list the tests it holds
         run: |
           cargo nextest archive --release --locked --workspace --archive-file loupe-tests.tar.zst
+          # Check compares the parts' results with this list, so a lost part cannot pass.
+          cargo nextest list --release --locked --workspace --message-format json > windows-inventory.json
           # Test binaries keep absolute paths from this build; the runners share one workspace path.
           pwd -W > build-path
           tar -cf windows-tests.tar loupe-tests.tar.zst build-path checks/generated
@@ -279,6 +280,16 @@ jobs:
           path: windows-tests.tar
           if-no-files-found: error
           retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ci-report-windows-inventory
+          path: windows-inventory.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+      # nextest runs no doc tests; a plain `cargo test` does.
+      - name: Doc tests
+        run: cargo test --release --locked --workspace --doc
 
   windows-test:
     needs: [changes, windows-build]
@@ -313,11 +324,13 @@ jobs:
           cargo-nextest nextest run --archive-file loupe-tests.tar.zst --extract-to . --extract-overwrite \
             --workspace-remap . --profile ci --partition "slice:${{ matrix.part }}/4" --no-tests fail
       - if: always()
+        run: cp target/nextest/ci/junit.xml "windows-junit-${{ matrix.part }}.xml"
+      - if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: junit-windows-${{ matrix.part }}
-          path: target/nextest/ci/junit.xml
-          if-no-files-found: ignore
+          name: ci-report-windows-test-${{ matrix.part }}
+          path: windows-junit-${{ matrix.part }}.xml
+          if-no-files-found: error
           overwrite: true
           retention-days: 7
 
