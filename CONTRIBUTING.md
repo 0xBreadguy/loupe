@@ -61,7 +61,9 @@ If you add a dependency, build once without `--locked`, commit `Cargo.lock`, and
 checks/scripts/ci.sh
 ```
 
-This is the Linux workspace and parity suite. It installs the reference app’s packages, builds the workspace, generates synthetic inputs and runs the comparisons. It also checks the report readers, the two reports sharing one cache, ask counts and privacy, and the Linux storage inventory. It needs Node.js 26.4 or later with `npm`, Python 3, and `tmux`.
+This is the Linux workspace and parity suite. It installs the reference app’s packages, builds the workspace, generates synthetic inputs and runs the comparisons. It also checks the report readers, the two reports sharing one cache, ask counts and privacy, the Linux storage inventory, and the dashboard and bar widget tests. It needs Node.js 26.4 or later with `npm`, Python 3, and `tmux`.
+
+Its checks are in groups: `static`, `harness`, `golden`, `tests`, `engine`, `grid-widths`, `grid-states`, `caps` and `tmux`. `ci.sh --list` names every check and its group, and `ci.sh --group NAME` runs one group (repeat it for several). CI runs each group in a job of its own, side by side, and its required `Check` job fails unless every check the list names passed, so a check added to `ci.sh` cannot be left out of CI. `T3_PARITY_SHARD=K/N` runs one part of the tmux comparison; `T3_PARITY_FILTER=TEXT` runs the cases whose label contains TEXT.
 
 What it compares, each on the same input for both programs:
 
@@ -95,7 +97,7 @@ cargo test --release --locked --target x86_64-pc-windows-gnullvm -p loupe-core -
 $WINE "$CARGO_TARGET_DIR/x86_64-pc-windows-gnullvm/release/loupe-term.exe" --once --demo
 ```
 
-Use a separate target directory, wine prefix and temporary directory for each concurrent task. `env.sh` unsets the display variables and disables wine's graphics drivers; keep it that way. Wine is compatibility evidence, not real-Windows verification. Wine's console bridge also garbles VT output, so screen frames are checked on real Windows by `crates/term/tests/conpty.rs` (the Windows job in `test.yml`, which runs on every pull request and on demand with `-f windows=true`). The focus-watcher test is ignored there because hosted runners have no signed-in desktop; run it with `-- --ignored` on a Windows desktop. Behavior that needs Windows Terminal, a Start-menu shortcut or an installed T3 Code has not run on a Windows desktop yet; say so when a change depends on it.
+Use a separate target directory, wine prefix and temporary directory for each concurrent task. `env.sh` unsets the display variables and disables wine's graphics drivers; keep it that way. Wine is compatibility evidence, not real-Windows verification. Wine's console bridge also garbles VT output, so screen frames are checked on real Windows by `crates/term/tests/conpty.rs` (the Windows jobs in `test.yml`, which run on every pull request that changes what the Rust tests read, and on every push to `main`). The focus-watcher test is ignored there because hosted runners have no signed-in desktop; run it with `-- --ignored` on a Windows desktop. Behavior that needs Windows Terminal, a Start-menu shortcut or an installed T3 Code has not run on a Windows desktop yet; say so when a change depends on it.
 
 These checks run separately from `ci.sh`:
 
@@ -163,7 +165,7 @@ Document the purpose of any new source field in the pull request. Check the exec
 
 ## What to run for what you changed
 
-`checks/scripts/ci.sh` runs most of what's below. It doesn't run the bar widget's tests or its plugin check, `asks-corpus.py --check`, the notices comparison, the window comparison or the benchmarks, so run those yourself when the row names them. While you work, the narrower commands are enough. Before the pull request, run `ci.sh` unless the change is documentation only.
+`checks/scripts/ci.sh` runs most of what's below. It doesn't run the bar widget's plugin check, `asks-corpus.py --check`, the notices comparison, the window comparison or the benchmarks, so run those yourself when the row names them. While you work, the narrower commands are enough. Before the pull request, run `ci.sh` unless the change is documentation only.
 
 | You changed | Run at least |
 | --- | --- |

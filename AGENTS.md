@@ -88,6 +88,7 @@ cargo build --release --locked
 cargo run --release -p loupe-term -- --demo
 cargo test --release --locked -p loupe-core
 checks/scripts/ci.sh             # everything CI runs; about 25 minutes; needs Node.js 26.4+, tmux
+checks/scripts/ci.sh --list      # its checks by group; --group NAME runs one group
 ```
 
 The rules, in the order they matter:

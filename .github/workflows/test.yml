@@ -1,59 +1,160 @@
 name: test
 
+# One required check, `Check`, at the end. Everything before it runs side by side:
+#
+#   changes ──┬── harness, tests ×2, windows-cross, windows-build ── windows-test ×4
+#             └── build ── gate: engine, grid-widths, grid-states, caps, tmux ×3
+#   static, windows-installer and (on main) macos start at once.
+#
+# `changes` (.github/scripts/ci-changes.py) picks the lanes a pull request can affect and fails
+# open; pushes and hand-started runs check everything. The groups are the ones in
+# checks/scripts/ci.sh, which still runs all of them, one after another, before a pull request.
+# Check (.github/scripts/ci-check.py) passes only when every job passed or was skipped because
+# its lane was off, every check `ci.sh --list` names passed exactly once, the tmux parts ran
+# every case between them, and the Windows parts ran every test the Windows build listed. A failed job can be re-run on its own: the jobs it needs keep their
+# artifacts for seven days.
+
 on:
   push:
     branches: [main]
   pull_request:
-  # Started by hand: Actions tab, then "test", then "Run workflow", or
-  #   gh workflow run test.yml --ref BRANCH
-  # That runs the two Linux jobs on any branch. The Windows jobs also run on every push to
-  # main and every pull request; by hand they and the macOS job run only when their box is
-  # ticked, and the Linux jobs can be left out:
-  #   gh workflow run test.yml --ref BRANCH -f linux=false -f macos=true
-  # On a private repository GitHub bills a macOS minute as ten Linux minutes and a Windows
-  # minute as two.
+  # gh workflow run test.yml --ref BRANCH [-f macos=true]
   workflow_dispatch:
     inputs:
-      linux:
-        description: Run the two Linux jobs
-        type: boolean
-        default: true
       macos:
-        description: Run the macOS preview checks
-        type: boolean
-        default: false
-      windows:
-        description: Run the Windows checks
+        description: Also run the macOS checks
         type: boolean
         default: false
 
 permissions:
   contents: read
 
+# A new push to a pull request cancels the run it replaces. Runs on main are never cancelled.
+concurrency:
+  group: test-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  test:
-    if: github.event_name != 'workflow_dispatch' || inputs.linux
+  changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.lanes.outputs.rust }}
+      gates: ${{ steps.lanes.outputs.gates }}
+    steps:
+      # Depth 2 brings the base the pull request's test merge is diffed against.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          sparse-checkout: .github/scripts
+      - name: The lane rules against known paths
+        run: python3 .github/scripts/ci-changes.py --self-test
+      - name: Lanes for this change
+        id: lanes
+        run: python3 .github/scripts/ci-changes.py
+
+  # Dashboard and bar widget tests, type check, whitespace. Always runs; about a minute.
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: The commit the change started from
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          base=HEAD^1
+          if [[ $EVENT == push && -n $BEFORE && $BEFORE != 0000000000000000000000000000000000000000 ]]; then
+            # Checking only the last commit would miss whitespace in the others, so a base that
+            # cannot be fetched fails the job.
+            git fetch --no-tags --depth=1 origin "$BEFORE" || { echo "::error::cannot fetch $BEFORE, the commit this push started from"; exit 1; }
+            base=$BEFORE
+          fi
+          echo "CI_DIFF_BASE=$(git rev-parse "$base")" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v7
         with:
           # OpenTUI's native core runs through Node's FFI, new in 26.4.
           node-version: 26
           cache: npm
           cache-dependency-path: oracle/package-lock.json
-      - name: Dashboard tests and type check
-        working-directory: oracle
-        run: |
-          npm ci
-          npm test
-          npm run check
-      - name: Bar widget tests
-        run: node --test test/
+      - run: checks/scripts/ci.sh --group static --report ci-report.jsonl
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-report-static
+          path: ci-report.jsonl
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
-  rust:
-    if: github.event_name != 'workflow_dispatch' || inputs.linux
+  # The two harnesses are separate Cargo workspaces, so they cannot use the release build.
+  harness:
+    needs: changes
+    if: needs.changes.outputs.gates == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: checks/scripts/ci.sh --group harness --report ci-report.jsonl
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-report-harness
+          path: ci-report.jsonl
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  # The two programs every parity group runs, built once.
+  build:
+    needs: changes
+    if: needs.changes.outputs.gates == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-release
+      - run: cargo build --release --locked
+      # tar keeps the executable bit, which an artifact alone drops.
+      - name: Pack the binaries
+        id: pack
+        run: |
+          tar -cf loupe-bins.tar target/release/loupe-term target/release/loupe-core
+          echo "digest=$(sha256sum target/release/loupe-term target/release/loupe-core | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: loupe-bins
+          path: loupe-bins.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  gate:
+    needs: [changes, build]
+    if: needs.changes.outputs.gates == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: engine
+          - group: grid-widths
+          - group: grid-states
+          - group: caps
+          # About four minutes each; checks/scripts/terminal-parity.ts balances the parts.
+          - { group: tmux, shard: 1/3 }
+          - { group: tmux, shard: 2/3 }
+          - { group: tmux, shard: 3/3 }
+    name: gate (${{ matrix.group }}${{ matrix.shard && format(' {0}', matrix.shard) || '' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -61,33 +162,237 @@ jobs:
           node-version: 26
           cache: npm
           cache-dependency-path: oracle/package-lock.json
+      - uses: actions/download-artifact@v8
+        with:
+          name: loupe-bins
+      - name: Unpack the binaries the build job made, and prove they are its bytes
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          tar -xf loupe-bins.tar
+          test "$(sha256sum target/release/loupe-term target/release/loupe-core | sha256sum | cut -d' ' -f1)" = "$DIGEST"
+      - name: tmux
+        if: matrix.group == 'tmux'
+        run: |
+          command -v tmux >/dev/null || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
+      - run: checks/scripts/ci.sh --prebuilt --group "${{ matrix.group }}" --report ci-report.jsonl
+        env:
+          T3_PARITY_SHARD: ${{ matrix.shard }}
+          T3_PARITY_REPORT: ${{ matrix.shard && format('{0}/tmux-report.json', github.workspace) || '' }}
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-report-gate-${{ strategy.job-index }}
+          path: |
+            ci-report.jsonl
+            tmux-report.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  # The Rust tests, in two jobs. `golden` replays the recorded fixtures in a checkout where no
+  # input has been generated, which shows they need none; `tests` runs every other test target.
+  tests:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [golden, tests]
+    name: tests (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - if: matrix.group == 'tests'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: oracle/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: .
-      - name: tmux, for the real-terminal gate
-        run: sudo apt-get update && sudo apt-get install -y tmux
-      - name: Rust workspace and parity gates
-        run: checks/scripts/ci.sh
+          shared-key: linux-${{ matrix.group }}
+      # Without tmux the real-terminal replay says SKIPPED and passes.
+      - name: tmux
+        if: matrix.group == 'golden'
+        run: |
+          command -v tmux >/dev/null || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
+      - run: checks/scripts/ci.sh --group "${{ matrix.group }}" --report ci-report.jsonl
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-report-${{ matrix.group }}
+          path: ci-report.jsonl
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
-  # Manual platform checks. macOS builds the preview and runs the workspace tests,
-  # including the presenter on a PTY. Windows type-checks the platform stubs.
-  portability-macos:
-    if: github.event_name == 'workflow_dispatch' && inputs.macos
-    runs-on: macos-latest
-    # Bound the manual job, including time spent in terminal tests.
-    timeout-minutes: 20
+  # Native Windows: compile the tests once as a nextest archive, then run it in four parts.
+  windows-build:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
       # Nothing here may reach a real T3 database. The runner has none; this makes it explicit.
       # (A job-level `env:` cannot name the runner's temporary folder, so a step sets it.)
+      - name: Point T3CODE_HOME at an empty folder
+        run: echo "T3CODE_HOME=$RUNNER_TEMP/t3-home" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
+      - name: Show the toolchain and target
+        run: rustc -Vv
+      - name: cargo check
+        run: cargo check --locked --all-targets
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: oracle/package-lock.json
+      - name: Generate synthetic terminal fixtures
+        run: |
+          npm ci --prefix oracle
+          node --experimental-ffi --disable-warning=ExperimentalWarning checks/scripts/fixtures.ts
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.152
+      - name: Build the test archive, and list the tests it holds
+        run: |
+          cargo nextest archive --release --locked --workspace --archive-file loupe-tests.tar.zst
+          # Check compares the parts' results with this list, so a lost part cannot pass.
+          cargo nextest list --release --locked --workspace --message-format json > windows-inventory.json
+          # Test binaries keep absolute paths from this build; the runners share one workspace path.
+          pwd -W > build-path
+          tar -cf windows-tests.tar loupe-tests.tar.zst build-path checks/generated
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-tests
+          path: windows-tests.tar
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ci-report-windows-inventory
+          path: windows-inventory.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+      # nextest runs no doc tests; a plain `cargo test` does.
+      - name: Doc tests
+        run: cargo test --release --locked --workspace --doc
+
+  windows-test:
+    needs: [changes, windows-build]
+    if: needs.changes.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    name: windows-test (${{ matrix.part }}/4)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Point T3CODE_HOME at an empty folder
+        run: echo "T3CODE_HOME=$RUNNER_TEMP/t3-home" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.152
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-tests
+      - name: Unpack, in the folder the tests were built in
+        run: |
+          tar -xf windows-tests.tar
+          test "$(cat build-path)" = "$(pwd -W)"
+      # nextest deals tests to parts by count, not time; four parts keep the slowest near the rest.
+      - name: Run part ${{ matrix.part }} of 4
+        run: |
+          cargo-nextest nextest run --archive-file loupe-tests.tar.zst --extract-to . --extract-overwrite \
+            --workspace-remap . --profile ci --partition "slice:${{ matrix.part }}/4" --no-tests fail
+      - if: always()
+        run: cp target/nextest/ci/junit.xml "windows-junit-${{ matrix.part }}.xml"
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-report-windows-test-${{ matrix.part }}
+          path: windows-junit-${{ matrix.part }}.xml
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  # Cross-link the Windows target on Linux: the first sign of a Windows-only compile error.
+  # llvm-mingw is pinned by version and hash.
+  windows-cross:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Point T3CODE_HOME at an empty folder
+        run: echo "T3CODE_HOME=$RUNNER_TEMP/t3-home" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnullvm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-cross
+      - name: Install the pinned llvm-mingw cross toolchain
+        run: |
+          set -euo pipefail
+          version=20261117
+          archive="llvm-mingw-$version-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          sha256=e7a15a49a2ea95e9f3d8a9d0cfabe5052a4b10fb4777cc54de5a8c27b64bb701
+          curl -fLO "https://github.com/mstorsjo/llvm-mingw/releases/download/$version/$archive"
+          echo "$sha256  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          tar -xJf "$archive" -C "$RUNNER_TEMP/llvm-mingw"
+          root="$RUNNER_TEMP/llvm-mingw/llvm-mingw-$version-ucrt-ubuntu-22.04-x86_64"
+          {
+            echo "CC_x86_64_pc_windows_gnullvm=$root/bin/x86_64-w64-mingw32-clang"
+            echo "AR_x86_64_pc_windows_gnullvm=$root/bin/llvm-ar"
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=$root/bin/x86_64-w64-mingw32-clang"
+          } >> "$GITHUB_ENV"
+      - name: cargo build for x86_64-pc-windows-gnullvm
+        run: cargo build --release --locked --workspace --target x86_64-pc-windows-gnullvm
+
+  # install.ps1 in a sandbox of scratch per-user folders. Always runs; about a minute.
+  windows-installer:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: pwsh -NoProfile -File checks/scripts/install-windows-test.ps1
+
+  # macOS on every push to main, and by hand. It builds the preview and runs the workspace
+  # tests, including the presenter on a PTY.
+  macos:
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.macos)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
       - name: Point T3CODE_HOME at an empty folder
         shell: bash
         run: echo "T3CODE_HOME=$RUNNER_TEMP/t3-home" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: .
+          shared-key: macos-release
       - name: Show the toolchain and target
         shell: bash
         run: rustc -Vv
@@ -110,71 +415,27 @@ jobs:
         shell: bash
         run: cargo test --release --locked --no-fail-fast
 
-  portability-windows:
-    if: github.event_name != 'workflow_dispatch' || inputs.windows
-    runs-on: windows-latest
-    # Compiling the release tests takes about 8 minutes on this runner (measured 2026-11-27).
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v7
-      - name: Point T3CODE_HOME at an empty folder
-        shell: bash
-        run: echo "T3CODE_HOME=$RUNNER_TEMP/t3-home" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: .
-      - name: Show the toolchain and target
-        shell: bash
-        run: rustc -Vv
-      - name: cargo check
-        shell: bash
-        run: cargo check --locked --all-targets
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 26
-          cache: npm
-          cache-dependency-path: oracle/package-lock.json
-      - name: Generate synthetic terminal fixtures
-        shell: bash
-        run: |
-          npm ci --prefix oracle
-          node --experimental-ffi --disable-warning=ExperimentalWarning checks/scripts/fixtures.ts
-      - name: cargo test
-        shell: bash
-        run: cargo test --release --locked --no-fail-fast
-
-  # Cross-link the Windows target on Linux, so pull requests exercise the Windows-only code
-  # even when the slower real-Windows job is not ticked. llvm-mingw is pinned by version and hash.
-  portability-windows-cross:
-    if: github.event_name != 'workflow_dispatch' || inputs.windows
+  check:
+    name: Check
+    if: always()
+    needs: [changes, static, windows-installer, harness, build, gate, tests, windows-build, windows-test, windows-cross, macos]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - name: Point T3CODE_HOME at an empty folder
-        run: echo "T3CODE_HOME=$RUNNER_TEMP/t3-home" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-gnullvm
-      - uses: Swatinem/rust-cache@v2
+          sparse-checkout: |
+            .github/scripts
+            checks/scripts/ci.sh
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v8
         with:
-          workspaces: .
-      - name: Install the pinned llvm-mingw cross toolchain
+          pattern: ci-report-*
+          path: reports
+      - name: The verdict
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          MACOS: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.macos) }}
         run: |
-          set -euo pipefail
-          version=20261117
-          archive="llvm-mingw-$version-ucrt-ubuntu-22.04-x86_64.tar.xz"
-          sha256=e7a15a49a2ea95e9f3d8a9d0cfabe5052a4b10fb4777cc54de5a8c27b64bb701
-          curl -fLO "https://github.com/mstorsjo/llvm-mingw/releases/download/$version/$archive"
-          echo "$sha256  $archive" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/llvm-mingw"
-          tar -xJf "$archive" -C "$RUNNER_TEMP/llvm-mingw"
-          root="$RUNNER_TEMP/llvm-mingw/llvm-mingw-$version-ucrt-ubuntu-22.04-x86_64"
-          {
-            echo "CC_x86_64_pc_windows_gnullvm=$root/bin/x86_64-w64-mingw32-clang"
-            echo "AR_x86_64_pc_windows_gnullvm=$root/bin/llvm-ar"
-            echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=$root/bin/x86_64-w64-mingw32-clang"
-          } >> "$GITHUB_ENV"
-      - name: cargo build for x86_64-pc-windows-gnullvm
-        run: cargo build --release --locked --workspace --target x86_64-pc-windows-gnullvm
+          python3 .github/scripts/ci-check.py --self-test
+          python3 .github/scripts/ci-check.py reports

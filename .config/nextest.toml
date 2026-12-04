@@ -1,0 +1,23 @@
+# cargo-nextest, used by CI's native Windows jobs (.github/workflows/test.yml), which build the
+# tests once and run them in three parts. Locally, `cargo test` runs the same tests.
+
+[profile.default]
+# No retries: a retry would have passed the reader/writer race fan.rs once had.
+retries = 0
+# Name a test that runs long, and stop one that hangs after three minutes.
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+[profile.ci]
+fail-fast = false
+
+[profile.ci.junit]
+path = "junit.xml"
+
+# golden_terminal.rs caps its tmux servers at four with an in-process permit. nextest runs each
+# test in its own process, so the same cap is set here.
+[test-groups]
+tmux = { max-threads = 4 }
+
+[[profile.default.overrides]]
+filter = "binary(golden_terminal)"
+test-group = "tmux"
