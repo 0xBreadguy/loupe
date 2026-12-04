@@ -19,7 +19,9 @@
 //
 // The terminal answers the Rust build at once, and the original once its first frame is complete:
 // the original draws differently depending on when its answers arrive, and that is the one arrival a
-// terminal can give it every time (see "The original's start").
+// terminal can give it every time (see "The original's start"). Answers that are slow or cut in two
+// leave in order through one queue, and a profile whose answers come too late keeps them until the
+// first frame, so neither is left to the machine's clock (see answering() and runProgram()).
 //
 // What it prints, besides the notes: `CAPS-TIMING event=start|end step="..." t_ms=N` as each step
 // starts and ends, on the monotonic clock; `CAPS-SUMMARY compared=N skipped=M` for the scenarios
@@ -83,6 +85,11 @@ type Profile = {
   latencyMs?: number
   splitAt?: number
   splitGapMs?: number
+  // The answers are meant to come after the program has stopped waiting for them: they are kept
+  // until its first frame is complete and the latency runs from there. On the clock alone they
+  // would be 400 ms after the queries against the presenter's 250 ms wait, and a program that the
+  // machine held up for 150 ms would have them in time.
+  late?: boolean
   // Answers starting with this are not cut. `?` is the Help key, so two cut answers that each
   // carry a `?` would open the overlay and close it again and hide the leak: leave one whole.
   keepWhole?: string
@@ -106,7 +113,7 @@ const PROFILES: Record<string, Profile> = {
     env: {COLORTERM: name === "color-rgb-silent" ? "truecolor" : "", TERM: name === "color-neither" ? "xterm" : name === "color-screen" ? "screen-256color" : "xterm-256color"},
     ...(name === "color-palette" ? {palette: ["#181825", "#1e1e2e", "#cdd6f4", "#f38ba8", "#a6e3a1", "#89b4fa", "#fab387", "#f9e2af", "#cba6f7", "#94e2d5", "#f5c2e7", "#74c7ec", "#b4befe", "#bac2de", "#a6adc8", "#6c7086"]} : {}),
     ...(["color-tc", "color-late-tc", "color-screen"].includes(name) ? {truecolorReply: "\x1bP1+r5463=31\x1b\\"} : {}),
-    ...(name === "color-late-tc" ? {latencyMs: 400, splitAt: 4, splitGapMs: 5} : {}),
+    ...(name === "color-late-tc" ? {late: true, latencyMs: 400, splitAt: 4, splitGapMs: 5} : {}),
   }])),
   "foot-2027-reset": { name: "foot-2027-reset", answers: true, osc66: true, known: new Set(FOOT_MODES), initial: { ...BASE_INITIAL, 2027: false }, da1: "\x1b[?62;4c" },
   "foot-2027-set": { name: "foot-2027-set", answers: true, osc66: true, known: new Set(FOOT_MODES), initial: { ...BASE_INITIAL, 2027: true }, da1: "\x1b[?62;4c" },
@@ -115,9 +122,10 @@ const PROFILES: Record<string, Profile> = {
   // 140 ms, well inside the presenter's 250 ms wait even on a loaded machine, so they still count,
   // and no piece may be a key.
   "foot-slow": { name: "foot-slow", answers: true, osc66: true, known: new Set(FOOT_MODES), initial: { ...BASE_INITIAL, 2027: false }, da1: "\x1b[?62;4c", latencyMs: 20, splitAt: 1, splitGapMs: 40 },
-  // Too slow: 400 ms, broken after `ESC [` with 80 ms between the pieces. Past the wait, so the
-  // terminal counts as one that did not answer, and the answers still must not be a key.
-  "foot-late": { name: "foot-late", answers: true, osc66: true, known: new Set(FOOT_MODES), initial: { ...BASE_INITIAL, 2027: false }, da1: "\x1b[?62;4c", latencyMs: 400, splitAt: 2, splitGapMs: 80, keepWhole: "\x1b[?62" },
+  // Too slow: after the first frame and 400 ms more, broken after `ESC [` with 80 ms between the
+  // pieces. Past the wait, so the terminal counts as one that did not answer, and the answers still
+  // must not be a key.
+  "foot-late": { name: "foot-late", answers: true, osc66: true, known: new Set(FOOT_MODES), initial: { ...BASE_INITIAL, 2027: false }, da1: "\x1b[?62;4c", late: true, latencyMs: 400, splitAt: 2, splitGapMs: 80, keepWhole: "\x1b[?62" },
   // tmux's side of it: answers the cursor and attribute queries, knows no 2027, ignores OSC 66.
   unsupported: { name: "unsupported", answers: true, osc66: false, known: new Set([1, 7, 12, 25, 1000, 1002, 1003, 1004, 1006, 1049, 2004, 2026]), initial: { ...BASE_INITIAL }, da1: "\x1b[?1;2c" },
   // tmux 3.8 as seen from inside a pane: the environment tmux sets, and the answers it gave on this
@@ -566,25 +574,31 @@ type Run = {
 // complete, and then leave in the order they were asked for. What the original draws depends on when
 // they arrive, and this is the only arrival the terminal can choose every time (see "The original's
 // start" below). The answer itself is worked out when the query is read, so a cursor report still
-// says where the cursor was then.
+// says where the cursor was then. In a profile whose answers are late (Profile.late) the Rust
+// build's are kept the same way: it has drawn without them, whatever the machine was doing.
 //
 // The original then draws the dashboard again, and at its idle rate of two frames a second that is
 // about 470 ms after the first frame: too close to the 700 ms of quiet that mean "settled" to leave
-// to the clock. `owed` is true from the moment kept answers leave until a frame is complete after
-// them, and no screen counts as settled while it is.
-function answering(side: Side, term: FakeTerminal, send: (reply: Buffer) => void) {
+// to the clock. `owed` is true from the moment the original's kept answers are let go until a frame
+// is complete after the last of them has been written (`send` says when), and no screen counts as
+// settled while it is. The Rust build need not draw again for a late answer (that is what the late
+// profiles ask), so nothing is owed for it; runProgram() counts its quiet from the last piece
+// written instead.
+function answering(side: Side, term: FakeTerminal, late: boolean, send: (reply: Buffer, written?: () => void) => void) {
   const kept: Buffer[] = []
-  let keeping = side === "node"
-  let framesWhenSent: number | null = null
+  let keeping = side === "node" || late
+  let framesWhenWritten: number | null = null
   return {
     take(replies: Buffer[]) {
       if (keeping && term.frames === 0) return void kept.push(...replies)
       keeping = false
-      if (kept.length) framesWhenSent = term.frames
-      for (const reply of [...kept.splice(0), ...replies]) send(reply)
+      const owing = side === "node" && kept.length > 0
+      if (owing) framesWhenWritten = Infinity
+      kept.splice(0).forEach((reply, i, all) => send(reply, owing && i === all.length - 1 ? () => (framesWhenWritten = term.frames) : undefined))
+      for (const reply of replies) send(reply)
     },
     get owed() {
-      return framesWhenSent !== null && term.frames <= framesWhenSent
+      return framesWhenWritten !== null && term.frames <= framesWhenWritten
     },
   }
 }
@@ -644,24 +658,63 @@ async function runProgram(side: Side, profileName: string, keys: string[], input
   let exited = false
   let exitCode: number | null = null
   // A terminal's answers leave it in order, whole or in pieces: one reply is finished before the
-  // next one starts, so a slow link delays the stream and never interleaves two answers.
+  // next one starts, so a slow link delays the stream and never interleaves two answers. One queue
+  // keeps that order: a piece is written when its time has come and every piece before it has been
+  // written. A timer for each piece does not keep it. Node files a timer under its whole
+  // milliseconds from the event loop's clock, which stands still while a turn of the loop runs, and
+  // runs the timers one duration at a time (lib/internal/timers.js: insert, listOnTimeout; Node
+  // 26.14), so of two pieces due together the one asked for later can be written first. With every
+  // core busy that happened in 2 of 120 starts in the late color profile, and in 0 of 120 through
+  // the queue.
   let streamFree = performance.now()
-  const sendReply = (reply: Buffer) => {
-    const write = (b: Buffer) => {
-      if (!exited) child.stdin.write(b)
+  let lastWrite = 0
+  const queue: { at: number; piece: Buffer; written?: () => void }[] = []
+  let draining = false
+  const write = (b: Buffer) => {
+    lastWrite = performance.now()
+    if (!exited) child.stdin.write(b)
+  }
+  const drain = async () => {
+    if (draining) return
+    draining = true
+    while (queue.length) {
+      const next = queue[0]!
+      // A timer can end a little early by this clock: wait again until the time has come.
+      for (let wait = next.at - performance.now(); wait > 0; wait = next.at - performance.now()) await sleep(wait)
+      write(next.piece)
+      queue.shift()
+      next.written?.()
     }
-    const cut = profile.splitAt && !(profile.keepWhole && reply.toString("latin1").startsWith(profile.keepWhole))
+    draining = false
+  }
+  const sendReply = (reply: Buffer, written?: () => void) => {
+    // Only the Rust build gets an answer in two pieces. Its parser is what a cut answer tests: no
+    // piece may be a key, however far apart the pieces are. The original gives an unfinished
+    // sequence 20 ms on a timer of its own and then reads the rest as typed keys (OpenTUI 0.8.3
+    // src/lib/stdin-parser.ts: DEFAULT_TIMEOUT_MS, reconcileTimeoutState, tryForceFlush;
+    // chunk-node-drh8dgw6.js 4768, 6221-6246, 5286-5291). Inside 20 ms two pieces are one answer to
+    // it; past that it is a different input, and no terminal can promise 20 ms to a program the
+    // machine is holding up. With every core busy and the pieces 5 ms apart, the original's list
+    // changed scope twice in 3 of 120 runs of the late color profile, as on the key `a`: the
+    // background color's answer has two (`rgb:1717/1a1a/1c1c`). In the one looked at, the terminal had
+    // written every piece within 4 ms of its time. So the original is given each answer whole.
+    const cut = side !== "node" && profile.splitAt && !(profile.keepWhole && reply.toString("latin1").startsWith(profile.keepWhole))
     const pieces = cut ? [reply.subarray(0, profile.splitAt), reply.subarray(profile.splitAt)] : [reply]
-    const wait = (profile.latencyMs ?? 0) > 0 || profile.splitAt
+    const wait = (profile.latencyMs ?? 0) > 0 || cut
     let at = Math.max(performance.now() + (profile.latencyMs ?? 0), streamFree)
     pieces.forEach((piece, i) => {
       if (i > 0) at += profile.splitGapMs ?? 0
-      if (wait) setTimeout(() => write(piece), Math.max(0, at - performance.now()))
-      else write(piece)
+      const last = i === pieces.length - 1 ? written : undefined
+      if (wait) queue.push({ at, piece, written: last })
+      else {
+        write(piece)
+        last?.()
+      }
     })
     streamFree = at
+    void drain()
   }
-  const answer = answering(side, term, sendReply)
+  const answer = answering(side, term, profile.late === true, sendReply)
   child.stdout.on("data", (chunk: Buffer) => {
     chunks.push(chunk)
     lastData = performance.now()
@@ -681,16 +734,17 @@ async function runProgram(side: Side, profileName: string, keys: string[], input
   })
   const snapshots: Snapshot[] = []
   let error: string | undefined
-  // Settled: at least one frame, a frame after any answers that were kept, and nothing written for
-  // a while. Calm mode stops drawing.
+  // Settled: at least one frame, a frame after any answers of the original's that were kept, no
+  // piece of an answer still waiting to be written, and nothing written by either side for a while.
+  // Calm mode stops drawing.
   const settle = async (label: string, quiet = 700, limit = 20_000) => {
     const start = performance.now()
     while (performance.now() - start < limit) {
       await sleep(40)
       if (exited) return false
-      if (term.frames > 0 && !answer.owed && performance.now() - lastData >= quiet) return true
+      if (term.frames > 0 && !answer.owed && queue.length === 0 && performance.now() - Math.max(lastData, lastWrite) >= quiet) return true
     }
-    error = `${label}: no settled frame in ${limit} ms${answer.owed ? " (none after the terminal's answers)" : ""}`
+    error = `${label}: no settled frame in ${limit} ms${answer.owed ? " (none after the terminal's answers)" : queue.length ? " (answers still waiting to be written)" : ""}`
     return false
   }
   try {
@@ -1082,8 +1136,9 @@ async function runPaste(side: "node" | "rust", c: PasteCase): Promise<Run & { al
   let pid: number | null = null
   const launched = performance.now()
   let firstFrameMs: number | null = null
-  const answer = answering(side, term, (reply) => {
+  const answer = answering(side, term, false, (reply, written) => {
     if (!exited) child.stdin.write(reply)
+    written?.()
   })
   child.stdout.on("data", (chunk: Buffer) => {
     if (pid === null) pid = Number(/PID:(\d+)/.exec(chunk.toString("latin1"))?.[1] ?? NaN) || null
