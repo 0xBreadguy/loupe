@@ -84,10 +84,11 @@ function Invoke-Installer([string]$Case, [string[]]$Arguments) {
     $stderr = Join-Path $caseDir 'stderr.txt'
     & $shellExe -NoProfile -File $script:Installer @Arguments > $stdout 2> $stderr
     $code = $LASTEXITCODE
+    # Windows PowerShell writes CRLF where PowerShell on Linux writes LF; compare lines, not endings.
     return [PSCustomObject]@{
         Exit = $code
-        Stdout = [string](Read-Text $stdout)
-        Stderr = [string](Read-Text $stderr)
+        Stdout = ([string](Read-Text $stdout)) -replace "`r`n", "`n"
+        Stderr = ([string](Read-Text $stderr)) -replace "`r`n", "`n"
     }
 }
 
@@ -105,8 +106,13 @@ function RelativeFiles([string]$RootPath) {
     $files = @(Get-ChildItem -LiteralPath $RootPath -Recurse -File -Force)
     $out = @()
     foreach ($file in $files) {
-        $relative = $file.FullName.Substring($RootPath.Length).TrimStart('\', '/')
-        $out += ($relative -replace '\\', '/')
+        $relative = ($file.FullName.Substring($RootPath.Length).TrimStart('\', '/')) -replace '\\', '/'
+        # PowerShell itself keeps a startup cache under LOCALAPPDATA (StartupProfileData-*), and the
+        # installer runs in a PowerShell whose LOCALAPPDATA is this scratch profile. Not the installer's.
+        if ($relative -like 'AppData/Local/Microsoft/PowerShell/*') {
+            continue
+        }
+        $out += $relative
     }
     return @($out | Sort-Object)
 }
