@@ -1022,45 +1022,73 @@ function clusterCase(cols: number, rows: number) {
   }
 }
 
-const only = process.env.T3_PARITY_FILTER ?? ""
-function wanted(label: string): boolean {
-  return only === "" || label.includes(only)
+// Every case, in the order a whole run takes them. `weight` is roughly the seconds a hosted runner
+// spends on the case (run 46506790521), and only balances the shards below.
+type Case = { label: string; weight: number; run: () => void }
+const plan: Case[] = []
+for (const [term, color] of [["tmux-256color", "truecolor"]] as const) {
+  for (const source of ["demo", "db"] as const) {
+    for (const [cols, rows] of [[80, 24], [120, 40], [233, 55], [60, 18]] as const) {
+      plan.push({ label: `${source} ${cols}x${rows} ${term} ${color}`, weight: 38, run: () => screenCase(source, cols, rows, term, color) })
+    }
+  }
 }
+// The other TERM values and the missing COLORTERM, at the size where the
+// full sequence already ran, so colour downgrades cannot hide in one layout.
+for (const [term, color] of [
+  ["tmux-256color", undefined],
+  ["xterm-256color", "truecolor"],
+  ["xterm-256color", undefined],
+  ["foot", "truecolor"],
+  ["foot", undefined],
+] as const) {
+  plan.push({ label: `demo 80x24 ${term} ${color ?? "no-colorterm"}`, weight: 38, run: () => screenCase("demo", 80, 24, term, color) })
+}
+plan.push({ label: "db 80x24 tmux-256color no-colorterm", weight: 38, run: () => screenCase("db", 80, 24, "tmux-256color", undefined) })
+for (const [cols, rows] of [[120, 40], [80, 24]] as const) plan.push({ label: `clusters ${cols}x${rows}`, weight: 67, run: () => clusterCase(cols, rows) })
+for (const how of ["q", "SIGTERM", "SIGHUP", "C-c", "paste+q", "paste+SIGTERM"] as const) plan.push({ label: `exit ${how}`, weight: 1, run: () => exitCase(how) })
+plan.push({ label: "paste demo 80x24 tmux-256color truecolor", weight: 38, run: () => screenCase("demo", 80, 24, "tmux-256color", "truecolor", { prefix: "paste ", steps: PASTE_PLAN }) })
+plan.push({ label: "not a terminal", weight: 1, run: nonTTY })
+plan.push({ label: "TERM=dumb", weight: 2, run: () => survival("TERM=dumb", 80, 24, "dumb") })
+plan.push({ label: "size 10x3", weight: 2, run: () => survival("size 10x3", 10, 3, "tmux-256color") })
+plan.push({ label: "size 1x1", weight: 2, run: () => survival("size 1x1", 1, 1, "tmux-256color") })
+plan.push({ label: "nested tmux", weight: 2, run: () => survival("nested tmux", 80, 24, "tmux-256color", true) })
+if (new Set(plan.map((c) => c.label)).size !== plan.length) throw new Error("two cases share a label")
+
+// T3_PARITY_FILTER=TEXT runs the cases whose label contains TEXT. T3_PARITY_SHARD=K/N runs part K
+// of N: each case goes, heaviest first, to the part with the least weight so far, so the parts
+// are disjoint, together are every case, and take about the same time. CI runs the parts as
+// separate jobs and checks that their reported labels add up to the whole plan.
+const only = process.env.T3_PARITY_FILTER ?? ""
+const shardSpec = process.env.T3_PARITY_SHARD ?? ""
+let shardOf = (_label: string) => true
+if (shardSpec !== "") {
+  const match = /^(\d+)\/(\d+)$/.exec(shardSpec)
+  const [k, n] = match ? [Number(match[1]), Number(match[2])] : [0, 0]
+  if (!match || n < 1 || k < 1 || k > n) throw new Error(`T3_PARITY_SHARD must be K/N with 1 <= K <= N, not ${shardSpec}`)
+  if (recording) throw new Error("T3_RECORD records every case; do not combine it with T3_PARITY_SHARD")
+  const load = new Array<number>(n).fill(0)
+  const part = new Map<string, number>()
+  const order = plan.map((c, i) => ({ c, i })).sort((a, b) => b.c.weight - a.c.weight || a.i - b.i)
+  for (const { c } of order) {
+    const lightest = load.indexOf(Math.min(...load))
+    part.set(c.label, lightest)
+    load[lightest] += c.weight
+  }
+  shardOf = (label) => part.get(label) === k - 1
+}
+const selectedCases = plan.filter((c) => shardOf(c.label) && (only === "" || c.label.includes(only)))
+const ranLabels: string[] = []
 
 try {
   serverUp()
-  const full: [string, string | undefined][] = [["tmux-256color", "truecolor"]]
-  for (const [term, color] of full) {
-    for (const source of ["demo", "db"] as const) {
-      for (const [cols, rows] of [[80, 24], [120, 40], [233, 55], [60, 18]] as const) {
-        const colorName = color ?? "no-colorterm"
-        if (wanted(`${source} ${cols}x${rows} ${term} ${colorName}`)) screenCase(source, cols, rows, term, color)
-      }
-    }
+  for (const c of selectedCases) {
+    // Each case starts from the server state serverUp left: cases that need another
+    // default-terminal set it themselves, and a shard must not inherit one from the case before.
+    tmux(["set-option", "-g", "default-terminal", "tmux-256color"])
+    c.run()
+    ranLabels.push(c.label)
   }
-  // The other TERM values and the missing COLORTERM, at the size where the
-  // full sequence already ran, so colour downgrades cannot hide in one layout.
-  for (const [term, color] of [
-    ["tmux-256color", undefined],
-    ["xterm-256color", "truecolor"],
-    ["xterm-256color", undefined],
-    ["foot", "truecolor"],
-    ["foot", undefined],
-  ] as const) {
-    const colorName = color ?? "no-colorterm"
-    if (wanted(`demo 80x24 ${term} ${colorName}`)) screenCase("demo", 80, 24, term, color)
-  }
-  if (wanted("db 80x24 tmux-256color no-colorterm")) screenCase("db", 80, 24, "tmux-256color", undefined)
-  for (const [cols, rows] of [[120, 40], [80, 24]] as const) if (wanted(`clusters ${cols}x${rows}`)) clusterCase(cols, rows)
-  for (const how of ["q", "SIGTERM", "SIGHUP", "C-c", "paste+q", "paste+SIGTERM"] as const) {
-    if (wanted(`exit ${how}`)) exitCase(how)
-  }
-  if (wanted("paste demo 80x24 tmux-256color truecolor")) screenCase("demo", 80, 24, "tmux-256color", "truecolor", { prefix: "paste ", steps: PASTE_PLAN })
-  if (wanted("not a terminal")) nonTTY()
-  if (wanted("TERM=dumb")) survival("TERM=dumb", 80, 24, "dumb")
-  if (wanted("size 10x3")) survival("size 10x3", 10, 3, "tmux-256color")
-  if (wanted("size 1x1")) survival("size 1x1", 1, 1, "tmux-256color")
-  if (wanted("nested tmux")) survival("nested tmux", 80, 24, "tmux-256color", true)
 } finally {
   tmux(["kill-server"], true)
   if (differences.length || errors.length) {
@@ -1073,8 +1101,20 @@ try {
   rmSync(work, { recursive: true, force: true })
 }
 
-const report = { version: 1, cases, differences: differences.length, errors: errors.length, deliberate: deliberate.length }
+const report = {
+  version: 1,
+  cases,
+  differences: differences.length,
+  errors: errors.length,
+  deliberate: deliberate.length,
+  shard: shardSpec || null,
+  filter: only || null,
+  planned: plan.map((c) => c.label),
+  ran: ranLabels,
+}
 console.log(JSON.stringify(report))
+// T3_PARITY_REPORT=FILE keeps the same report in a file, for CI's completeness check.
+if (process.env.T3_PARITY_REPORT) writeFileSync(process.env.T3_PARITY_REPORT, JSON.stringify(report) + "\n")
 for (const item of deliberate) console.error("deliberate: " + item)
 for (const note of notes) console.error("note: " + note)
 for (const difference of differences) console.error("difference: " + difference)
