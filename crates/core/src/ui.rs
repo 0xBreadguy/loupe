@@ -2881,6 +2881,32 @@ mod prepared_tests {
     }
 
     #[test]
+    fn tokens_today_tile_names_t3_turns_when_it_falls_back() {
+        let palette = Palette::fallback();
+        let screen = |s: &State| {
+            let (canvas, _) = draw_grid(s, 160, 40, &palette);
+            (0..40).map(|y| canvas.row_text(y)).collect::<Vec<_>>().join("\n")
+        };
+        let mut state = State::new(model::Snapshot::default());
+        state.usage = vec![overview::Provider {
+            id: "codex".into(),
+            name: "codex".into(),
+            today: 1200.,
+            ..overview::Provider::default()
+        }];
+        assert!(!screen(&state).contains("from T3 turns"), "Omarchy records need no note");
+
+        state.usage_source = Some(crate::source::daily_usage::SOURCE_LABEL);
+        assert!(screen(&state).contains("from T3 turns"));
+
+        // No finished turns yet: the tile says so without blaming missing Omarchy data.
+        state.usage.clear();
+        let empty = screen(&state);
+        assert!(empty.contains("none yet today"));
+        assert!(!empty.contains("no Omarchy usage data"));
+    }
+
+    #[test]
     fn short_dashboard_notice_preserves_the_reference_outside_product_mode() {
         let mut state = State::new(model::Snapshot::default());
         let palette = Palette::fallback();

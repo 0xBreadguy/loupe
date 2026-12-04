@@ -14,10 +14,10 @@ The short list is in the [README](../README.md). This is the long one.
   is an Omarchy `colors.toml` plus a few optional keys. See [themes](themes.md).
 
 - **Big numbers up top:** active agents, agents waiting on you, tool calls per
-  minute, peak context, tokens today, failed calls. Tokens today (and the
-  `MODELS TODAY` breakdown below the pulse) use Omarchy's usage records when
-  present, and otherwise fall back to T3 Code's completed turns for today so
-  non-Omarchy Linux, macOS and Windows show live totals too. Only numbers worth a look
+  minute, peak context, tokens today, failed calls. Tokens today come from
+  Omarchy's usage records. Without them, they're the input and output tokens of
+  the T3 turns that finished today, counted the way Recap counts them, and the
+  tile says `from T3 turns`. Only numbers worth a look
   are big: zeros stay small and dim, and a missing value is a small `—` with the
   reason. If T3 can't be read, the tiles say so instead of showing zeros. In a
   window at least 44 rows tall and about 190 columns wide, every big number is
