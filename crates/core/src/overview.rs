@@ -636,9 +636,17 @@ fn draw_kpis(
             quiet: today == 0. || s.usage.is_empty(),
             alert: false,
             note: if s.usage.is_empty() {
-                "no Omarchy usage data".into()
+                if s.usage_source.is_some() {
+                    "none yet today".into()
+                } else {
+                    "no Omarchy usage data".into()
+                }
             } else if today == 0. {
                 "none yet today".into()
+            } else if s.usage_source.is_some() {
+                // Name the source on the tile itself: MODELS TODAY, which also names it, is
+                // not drawn in every layout.
+                "from T3 turns".into()
             } else {
                 String::new()
             },
@@ -1159,7 +1167,7 @@ pub fn draw_extras(c: &mut Canvas, r: Rect, s: &State, p: &Palette) {
             r.w,
             "MODELS TODAY",
             p,
-            "Omarchy usage records",
+            s.usage_source.unwrap_or("Omarchy usage records"),
             p.dim,
         );
         y += 1;
