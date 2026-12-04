@@ -21,9 +21,10 @@
 // the original draws differently depending on when its answers arrive, and that is the one arrival a
 // terminal can give it every time (see "The original's start").
 //
-// What it prints, besides the notes: `CAPS-SUMMARY compared=N skipped=M` for the scenarios both
-// programs ran in, then one line of JSON. Any scenario not compared fails the gate, so a pass always
-// says `skipped=0`.
+// What it prints, besides the notes: `CAPS-TIMING event=start|end step="..." t_ms=N` as each step
+// starts and ends, on the monotonic clock; `CAPS-SUMMARY compared=N skipped=M` for the scenarios
+// both programs ran in; then one line of JSON. Any scenario not compared fails the gate, so a pass
+// always says `skipped=0`.
 //
 // Scratch files (the demo database and its copies, a few MB) go under TMPDIR, as in the other gates.
 // Other knobs, for looking by hand: T3_CAPS_KEYS (a JSON array of input to send instead of the
@@ -588,6 +589,25 @@ function answering(side: Side, term: FakeTerminal, send: (reply: Buffer) => void
   }
 }
 
+// Where the time goes. One line when a step starts and one when it ends, written as it happens, on
+// the monotonic clock (milliseconds since this process started): a log shows which step was slow, and
+// which one was running if the gate never finished.
+async function timed<T>(label: string, run: () => Promise<T>, detail: (result: T) => string = () => ""): Promise<T> {
+  const start = performance.now()
+  console.error(`CAPS-TIMING event=start step=${JSON.stringify(label)} t_ms=${start.toFixed(0)}`)
+  let extra = ""
+  try {
+    const result = await run()
+    extra = detail(result)
+    return result
+  } finally {
+    const end = performance.now()
+    console.error(`CAPS-TIMING event=end step=${JSON.stringify(label)} t_ms=${end.toFixed(0)} elapsed_ms=${(end - start).toFixed(0)}${extra}`)
+  }
+}
+const firstFrames = (runs: { side: Side; firstFrameMs: number | null }[]) =>
+  runs.map((r) => ` ${r.side === "node" ? "original" : r.side}_first_frame_ms=${r.firstFrameMs === null ? "none" : r.firstFrameMs.toFixed(0)}`).join("")
+
 // Runs kept under T3_CAPS_KEEP so far, per program and profile: later runs get -2, -3, ...
 const keptRuns = new Map<string, number>()
 async function runProgram(side: Side, profileName: string, keys: string[], input: string[] = ["--demo"], extraEnv: Record<string, string> = {}): Promise<Run> {
@@ -882,7 +902,7 @@ function emptyFirstFrame(raw: Buffer): boolean {
 async function scenario(profileName: string, keys: string[], input: string[] = ["--demo"], tag = "") {
   const label = `${profileName}${tag}`
   const profile = PROFILES[profileName]!
-  const [node, rust] = await Promise.all([runProgram("node", profileName, keys, input), runProgram("rust", profileName, keys, input)])
+  const [node, rust] = await timed(label, () => Promise.all([runProgram("node", profileName, keys, input), runProgram("rust", profileName, keys, input)]), firstFrames)
   for (const r of [node, rust]) if (r.error) errors.push(`${label} ${r.side}: ${r.error}`)
   // Every way out of here before the cells are compared is an error or a difference: none is a pass.
   if (node.error || rust.error) {
@@ -1060,6 +1080,8 @@ async function runPaste(side: "node" | "rust", c: PasteCase): Promise<Run & { al
   let exited = false
   let exitCode: number | null = null
   let pid: number | null = null
+  const launched = performance.now()
+  let firstFrameMs: number | null = null
   const answer = answering(side, term, (reply) => {
     if (!exited) child.stdin.write(reply)
   })
@@ -1067,7 +1089,9 @@ async function runPaste(side: "node" | "rust", c: PasteCase): Promise<Run & { al
     if (pid === null) pid = Number(/PID:(\d+)/.exec(chunk.toString("latin1"))?.[1] ?? NaN) || null
     chunks.push(chunk)
     lastData = performance.now()
-    answer.take(term.feed(chunk))
+    const replies = term.feed(chunk)
+    if (firstFrameMs === null && term.frames > 0) firstFrameMs = performance.now() - launched
+    answer.take(replies)
   })
   child.stderr.on("data", () => {})
   child.stdin.on("error", () => {})
@@ -1141,7 +1165,7 @@ async function runPaste(side: "node" | "rust", c: PasteCase): Promise<Run & { al
     exit: { code: exitCode, state: term.stateAtRest() },
     modeLog: term.modeLog,
     raw: Buffer.concat(chunks),
-    firstFrameMs: null,
+    firstFrameMs,
     notes: term.unwrapped,
     oscWidths: {},
     error,
@@ -1208,7 +1232,7 @@ async function pasteCase(c: PasteCase, attempts = 1) {
   let node!: Awaited<ReturnType<typeof runPaste>>
   let rust!: Awaited<ReturnType<typeof runPaste>>
   for (let attempt = 1; attempt <= attempts; attempt++) {
-    ;[node, rust] = await Promise.all([runPaste("node", c), runPaste("rust", c)])
+    ;[node, rust] = await timed(attempt > 1 ? `${label}, attempt ${attempt}` : label, () => Promise.all([runPaste("node", c), runPaste("rust", c)]), firstFrames)
     // The original gave up on the cut marker (a slow machine): the run says nothing about either.
     if (!node.leaked || attempt === attempts) break
   }
@@ -1265,7 +1289,7 @@ async function lostEndMarker() {
     ],
   }
   const control: PasteCase = { name: "control", profile, steps: [{ name: "j", write: ["j"], frame: true }] }
-  const [node, rust, ref] = await Promise.all([runPaste("node", lost), runPaste("rust", lost), runPaste("node", control)])
+  const [node, rust, ref] = await timed(label, () => Promise.all([runPaste("node", lost), runPaste("rust", lost), runPaste("node", control)]), firstFrames)
   for (const r of [node, rust, ref]) if (r.error) errors.push(`${label} ${r.side}: ${r.error}`)
   if (node.error || rust.error || ref.error) return
   const start = node.snapshots[0]!.grid
@@ -1295,8 +1319,8 @@ async function lostEndMarker() {
   // A signal still ends both, in the middle of a paste, with the modes put back.
   for (const signal of ["SIGTERM", "SIGHUP"] as const) {
     const sig: PasteCase = { name: `lost end marker, then ${signal}`, profile, endWith: "signal", steps: [{ name: "start marker, no end", write: [PASTE_S + "qqq", 300] }, { name: signal, write: [], signal }] }
-    const [n, r] = await Promise.all([runPaste("node", sig), runPaste("rust", sig)])
     const l = `paste ${profile} ${sig.name}`
+    const [n, r] = await timed(l, () => Promise.all([runPaste("node", sig), runPaste("rust", sig)]), firstFrames)
     for (const x of [n, r]) if (x.error) errors.push(`${l} ${x.side}: ${x.error}`)
     if (n.error || r.error) continue
     cases++
@@ -1341,7 +1365,7 @@ async function main() {
   // 2. A terminal that says "not supported": the Rust build writes what it wrote before it probed.
   ran.unsupported = await scenario("unsupported", KEYS)
   // 3. A terminal that answers nothing: only the Rust build, which must not wait for the original's backstop.
-  const silent = await runProgram("rust", "silent", KEYS)
+  const silent = await timed("silent rust", () => runProgram("rust", "silent", KEYS), (r) => firstFrames([r]))
   if (silent.error) errors.push(`silent rust: ${silent.error}`)
   else {
     const plain = ran.unsupported!.rust
@@ -1362,7 +1386,7 @@ async function main() {
     ["foot-slow", true, ran["foot-2027-reset"]!.node],
     ["foot-late", false, ran.unsupported!.rust],
   ] as const) {
-    const r = await runProgram("rust", name, KEYS)
+    const r = await timed(`${name} rust`, () => runProgram("rust", name, KEYS), (run) => firstFrames([run]))
     if (r.error) {
       errors.push(`${name} rust: ${r.error}`)
       continue
@@ -1381,7 +1405,7 @@ async function main() {
   // 4. Byte-for-byte against a build from before the probe, when there is one.
   if (baselineBin) {
     for (const name of ["unsupported", "silent"]) {
-      const before = await runProgram("baseline", name, KEYS)
+      const before = await timed(`${name} baseline`, () => runProgram("baseline", name, KEYS), (r) => firstFrames([r]))
       const after = name === "silent" ? silent : ran.unsupported!.rust
       cases++
       if (before.error || after.error) errors.push(`baseline ${name}: ${before.error ?? after.error}`)
