@@ -866,6 +866,27 @@ fn final_modes(raw: &[u8]) -> BTreeMap<String, String> {
     out
 }
 
+/// stty's output without PENDIN on macOS. XNU sets PENDIN itself whenever the terminal is switched
+/// back to canonical mode without a flush, and clears it at the next input byte or read
+/// (`ttioctl_locked`'s TIOCSETA case and `ttyinput`/`ttread` in bsd/kern/tty.c, apple-oss-distributions/xnu
+/// at f6217f891ac0). So any program that restores the terminal, the original's libuv
+/// (`TCSADRAIN`) included, leaves it set until a byte arrives, and whether one arrives before the
+/// wrapper's `stty` is timing. It is the kernel's state, not a mode the program changed.
+fn without_pendin(text: &str) -> String {
+    if !cfg!(target_os = "macos") {
+        return text.to_string();
+    }
+    const PENDIN: u64 = 0x2000_0000;
+    let fields: Vec<String> = text
+        .split(':')
+        .map(|field| match field.strip_prefix("lflag=").and_then(|hex| u64::from_str_radix(hex, 16).ok()) {
+            Some(flags) => format!("lflag={:x}", flags & !PENDIN),
+            None => field.to_string(),
+        })
+        .collect();
+    fields.join(":").replace(" pendin", " -pendin").replace("\tpendin", "\t-pendin")
+}
+
 fn exit_case(how: &str) {
     if !needs_tmux(&format!("exit {how}")) {
         return;
@@ -948,8 +969,8 @@ fn exit_case(how: &str) {
         assert!(!text.trim().is_empty(), "{name} was empty");
         text
     };
-    let before = [capture("stty-before"), capture("stty-a-before")];
-    let after = [capture("stty-after"), capture("stty-a-after")];
+    let before = [capture("stty-before"), capture("stty-a-before")].map(|text| without_pendin(&text));
+    let after = [capture("stty-after"), capture("stty-a-after")].map(|text| without_pendin(&text));
     let restored = before == after;
     if restored != recorded["sttyRestored"].as_bool().unwrap() {
         problems.push(format!("stty restored: {restored}, the original: {}\nbefore: {before:?}\nafter: {after:?}", recorded["sttyRestored"]));
