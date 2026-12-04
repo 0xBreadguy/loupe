@@ -17,6 +17,10 @@
 //   ... --startup N     measure launch to first complete frame in a terminal that answers nothing
 //                       (N runs, alternating the build and T3_CAPS_BASELINE_BINARY)
 //
+// The terminal answers the Rust build at once, and the original once its first frame is complete:
+// the original draws differently depending on when its answers arrive, and that is the one arrival a
+// terminal can give it every time (see "The original's start").
+//
 // Scratch files (the demo database and its copies, a few MB) go under TMPDIR, as in the other gates.
 // Other knobs, for looking by hand: T3_CAPS_KEYS (a JSON array of input to send instead of the
 // default keys), T3_CAPS_KEEP=<dir> (keep the bytes each program wrote), T3_CAPS_SHOW=<n> (list n
@@ -552,6 +556,34 @@ type Run = {
   error?: string
 }
 
+// When the terminal's answers reach the program. The Rust build's leave at once: it waits for them
+// before it draws anything, so it starts one way. The original's are kept until its first frame is
+// complete, and then leave in the order they were asked for. What the original draws depends on when
+// they arrive, and this is the only arrival the terminal can choose every time (see "The original's
+// start" below). The answer itself is worked out when the query is read, so a cursor report still
+// says where the cursor was then.
+//
+// The original then draws the dashboard again, and at its idle rate of two frames a second that is
+// about 470 ms after the first frame: too close to the 700 ms of quiet that mean "settled" to leave
+// to the clock. `owed` is true from the moment kept answers leave until a frame is complete after
+// them, and no screen counts as settled while it is.
+function answering(side: Side, term: FakeTerminal, send: (reply: Buffer) => void) {
+  const kept: Buffer[] = []
+  let keeping = side === "node"
+  let framesWhenSent: number | null = null
+  return {
+    take(replies: Buffer[]) {
+      if (keeping && term.frames === 0) return void kept.push(...replies)
+      keeping = false
+      if (kept.length) framesWhenSent = term.frames
+      for (const reply of [...kept.splice(0), ...replies]) send(reply)
+    },
+    get owed() {
+      return framesWhenSent !== null && term.frames <= framesWhenSent
+    },
+  }
+}
+
 // Runs kept under T3_CAPS_KEEP so far, per program and profile: later runs get -2, -3, ...
 const keptRuns = new Map<string, number>()
 async function runProgram(side: Side, profileName: string, keys: string[], input: string[] = ["--demo"], extraEnv: Record<string, string> = {}): Promise<Run> {
@@ -605,6 +637,7 @@ async function runProgram(side: Side, profileName: string, keys: string[], input
     })
     streamFree = at
   }
+  const answer = answering(side, term, sendReply)
   child.stdout.on("data", (chunk: Buffer) => {
     chunks.push(chunk)
     lastData = performance.now()
@@ -614,7 +647,7 @@ async function runProgram(side: Side, profileName: string, keys: string[], input
       firstFrameMs = performance.now() - launched
       firstGrid = term.grid()
     }
-    for (const reply of replies) sendReply(reply)
+    answer.take(replies)
   })
   child.stderr.on("data", () => {})
   child.stdin.on("error", () => {})
@@ -624,15 +657,16 @@ async function runProgram(side: Side, profileName: string, keys: string[], input
   })
   const snapshots: Snapshot[] = []
   let error: string | undefined
-  // Settled: at least one frame, and nothing written for a while. Calm mode stops drawing.
+  // Settled: at least one frame, a frame after any answers that were kept, and nothing written for
+  // a while. Calm mode stops drawing.
   const settle = async (label: string, quiet = 700, limit = 20_000) => {
     const start = performance.now()
     while (performance.now() - start < limit) {
       await sleep(40)
       if (exited) return false
-      if (term.frames > 0 && performance.now() - lastData >= quiet) return true
+      if (term.frames > 0 && !answer.owed && performance.now() - lastData >= quiet) return true
     }
-    error = `${label}: no settled frame in ${limit} ms`
+    error = `${label}: no settled frame in ${limit} ms${answer.owed ? " (none after the terminal's answers)" : ""}`
     return false
   }
   try {
@@ -705,14 +739,16 @@ function describe(c: Cell) {
 // One kind of difference is not the programs' and cannot be seen, and terminal-parity.ts accepts the
 // same thing in tmux (see compareRaw there). In a terminal without explicit widths, where the
 // terminal measures a cluster differently from the original's renderer, the blank cells to the right
-// of it are not written again, so they keep the foreground an earlier frame gave them, and the
-// original's earliest frames vary from run to run. The slow start below is one way that happens and
-// is caught by its first frame; on GitHub's two-core runner the original also did it once with a
-// first frame that looked complete (2026-11-17: three cells, original white, Rust default, in the
-// unsupported profile only, with code that had passed there four times). A cell that holds a space
-// in both programs, with the same background and weight, shows nothing whatever its foreground.
-// With `blankForeground` those cells are counted and noted, to the right of a non-ASCII cell on
-// their row, and nowhere else.
+// of it are not written again, so they keep the foreground an earlier frame gave them. The original
+// draws the dashboard twice here, before the terminal's answers and after them (see "The original's
+// start"), and the Rust build once, so the first drawing leaves such cells behind in every run: in
+// the unsupported profile's cluster screens, three cells at the start and one after each of three
+// keys, white in the original and the default color in Rust, on the default background. (GitHub's
+// runner showed three such cells once on 2026-11-17, in that profile only and after a first frame
+// that looked complete: the same picture, so most likely answers that arrived after the first frame.)
+// A cell that holds a space in both programs, with the same background and weight, shows nothing
+// whatever its foreground. With `blankForeground` those cells are counted and noted, to the right of
+// a non-ASCII cell on their row, and nowhere else.
 let blankForegroundCells = 0
 function compareGrids(label: string, a: Cell[], b: Cell[], nameA = "original", nameB = "rust", flags = true, blankForeground = false) {
   cases++
@@ -789,16 +825,48 @@ function everOn(r: Run): number[] {
   return [...new Set(r.modeLog.filter((m) => m.on).map((m) => m.mode))].sort((a, b) => a - b)
 }
 
-// The original has two ways to start. Usually its first frame holds the dashboard. On a slow
-// machine it draws an empty frame before its data is ready and then the dashboard as an update, and
-// an update moves the cursor after every wide cluster where a first frame does not. In a terminal
-// without explicit widths the two leave different cells beside a cluster the terminal measures
-// differently: the original differs from itself. The Rust build always draws the dashboard in its
-// first frame, so a slow start of the original says nothing about it. Such a run is repeated, and
-// if the original starts slowly every time the cells are not compared and the profile is counted.
-const SLOW_START_ATTEMPTS = 4
-const slowStarts: string[] = []
-function startedSlowly(raw: Buffer): boolean {
+// ── The original's start ──────────────────────────────────────────────────────
+// The original starts in one of three ways, and which one is decided by when the terminal's answers
+// reach it. The rule is OpenTUI 0.8.3's (oracle/node_modules/@opentui/core/chunk-node-drh8dgw6.js,
+// built from its src/renderer.ts and src/NativeSession.ts; the line numbers are that file's):
+//
+//   - createCliRenderer() gives the app its renderer only when setupTerminal() is done (21494), and
+//     the app puts the dashboard in the renderer's tree after that (oracle/src/app.ts, run()).
+//     setupTerminal() waits for a native step that writes the queries and then the alternate-screen
+//     switch from a thread of its own (23360, 17123), and hears that a write is done by polling: 64
+//     times on setImmediate within half a millisecond, then on timers of 1 ms and longer (16581,
+//     17337-17340).
+//   - An answer that changes what OpenTUI knows of the terminal asks for a frame, drawn in full
+//     (processCapabilitySequence, 23545-23546).
+//   - A frame asked for while setupTerminal() is still waiting is queued (22203, 24340), waits with it
+//     (24775) and is painted the moment it ends (24831), which is before the app has its renderer.
+//
+// So: answers that arrive during setup give an empty frame and then the dashboard as an update.
+// Answers that arrive after setup and before the first frame is drawn give one frame, the dashboard.
+// Answers that arrive after the first frame give the dashboard as a terminal that said nothing gets
+// it, and then all of it again, drawn in full.
+//
+// An update moves the cursor after every wide cluster where a frame drawn in full does not. In a
+// terminal without explicit widths the two leave different cells beside a cluster the terminal
+// measures differently, so after the empty frame the original differs from itself (97 cells of the
+// first cluster screen in the ghostty profile, 84 in the unsupported one). The Rust build draws
+// the dashboard once, in full, after its answers.
+//
+// A terminal that answers the moment it is asked, as this one did for both programs, leaves the first
+// two to the machine's scheduler: an answer inside about 2 ms of the queries arrives during setup.
+// Measured on a 22-thread laptop, the empty frame came in 0 of 30 starts with every core free, in 7 to
+// 10 of 30 on two cores, and in 27 of 30 on one; with the answers held back 2 ms or longer, in 0 of
+// 20 on one core. This gate used to run such a start again, up to four times, and then leave the
+// profile out, and it failed on GitHub's runners when three profiles were left out at once. Those were
+// the fastest runners of the sample, not the slowest.
+//
+// The terminal cannot choose the second start: the gap it has to hit is inside the original. It can
+// always choose the third, by keeping the answers until the first frame is complete (answering()),
+// and that is what it does. Nothing is run again and nothing is left out: the original's last drawing
+// is in full, with everything known, as the Rust build's only one is. What the first drawing leaves
+// behind is in compareGrids. An empty first frame now means the rule above no longer holds, and is an
+// error.
+function emptyFirstFrame(raw: Buffer): boolean {
   const from = raw.indexOf("\x1b[?2026h")
   if (from < 0) return false
   const to = raw.indexOf("\x1b[?2026l", from)
@@ -808,20 +876,12 @@ function startedSlowly(raw: Buffer): boolean {
 async function scenario(profileName: string, keys: string[], input: string[] = ["--demo"], tag = "") {
   const label = `${profileName}${tag}`
   const profile = PROFILES[profileName]!
-  let node!: Awaited<ReturnType<typeof runProgram>>
-  let rust!: Awaited<ReturnType<typeof runProgram>>
-  let slow = false
-  for (let attempt = 1; attempt <= SLOW_START_ATTEMPTS; attempt++) {
-    ;[node, rust] = await Promise.all([runProgram("node", profileName, keys, input), runProgram("rust", profileName, keys, input)])
-    slow = !profile.osc66 && !node.error && startedSlowly(node.raw)
-    if (!slow) break
-  }
+  const [node, rust] = await Promise.all([runProgram("node", profileName, keys, input), runProgram("rust", profileName, keys, input)])
   for (const r of [node, rust]) if (r.error) errors.push(`${label} ${r.side}: ${r.error}`)
   if (node.error || rust.error) return { node, rust }
-  if (!node.error && startedSlowly(rust.raw)) differences.push(`${label}: Rust drew an empty first frame`)
-  if (slow) {
-    slowStarts.push(label)
-    notes.push(`${label}: the original drew an empty frame before the dashboard in all ${SLOW_START_ATTEMPTS} attempts (a slow machine); its cells were not compared`)
+  if (emptyFirstFrame(rust.raw)) differences.push(`${label}: Rust drew an empty first frame`)
+  if (emptyFirstFrame(node.raw)) {
+    errors.push(`${label}: the original drew an empty frame before the dashboard, with no answer sent to it before its first frame (see "The original's start"); its cells were not compared`)
     return { node, rust }
   }
   if (node.snapshots.length !== rust.snapshots.length) {
@@ -847,10 +907,11 @@ async function scenario(profileName: string, keys: string[], input: string[] = [
   // Mode 2027 at exit. The original leaves it on whatever it found; Rust puts it back as found.
   const found = profile.initial[2027] ?? false
   // The original never switches 2027 off. Whether it switches it on depends on whether the terminal's
-  // answer reaches it before its own setup runs: in this terminal it did in most runs and not in
-  // one in fifteen, with the same answers (and in the capture from foot it did). So its end state is
-  // only held to "still on" when the terminal started with it on. Rust puts it back as it found
-  // it: on only if it was already on, whatever the original did.
+  // answer reaches it before its own setup runs (see "The original's start"; in the capture from
+  // foot it switched it on). Here its setup always runs first, but its end state is still only held
+  // to "still on" when the terminal started with it on, so this check does not rest on when the
+  // answers arrive. Rust puts it back as it found it: on only if it was already on, whatever the
+  // original did.
   checkExit(`${label} exit original`, node, profile.initial, found ? "left on" : "either")
   checkExit(`${label} exit rust`, rust, profile.initial, found ? "left on" : "untouched")
   // What Rust does with 2027 follows the answer, not a race: on if reported off and settable, left
@@ -986,11 +1047,14 @@ async function runPaste(side: "node" | "rust", c: PasteCase): Promise<Run & { al
   let exited = false
   let exitCode: number | null = null
   let pid: number | null = null
+  const answer = answering(side, term, (reply) => {
+    if (!exited) child.stdin.write(reply)
+  })
   child.stdout.on("data", (chunk: Buffer) => {
     if (pid === null) pid = Number(/PID:(\d+)/.exec(chunk.toString("latin1"))?.[1] ?? NaN) || null
     chunks.push(chunk)
     lastData = performance.now()
-    for (const reply of term.feed(chunk)) if (!exited) child.stdin.write(reply)
+    answer.take(term.feed(chunk))
   })
   child.stderr.on("data", () => {})
   child.stdin.on("error", () => {})
@@ -1003,7 +1067,7 @@ async function runPaste(side: "node" | "rust", c: PasteCase): Promise<Run & { al
     while (performance.now() - start < limit) {
       await sleep(40)
       if (exited) return false
-      if (term.frames > 0 && performance.now() - lastData >= quiet) return true
+      if (term.frames > 0 && !answer.owed && performance.now() - lastData >= quiet) return true
     }
     return false
   }
@@ -1328,7 +1392,7 @@ async function main() {
 
 function finish() {
   const report = {
-    version: 1,
+    version: 2,
     cases,
     cells_compared: cellsCompared,
     explicit_width_cells_seen: explicitCells,
@@ -1338,11 +1402,7 @@ function finish() {
     open_cluster_cells: clusterCells,
     blank_foreground_cells_let_through: blankForegroundCells,
     cluster_cells_seen: clusterCellsSeen,
-    profiles_skipped_for_a_slow_start: slowStarts.length,
   }
-  // A machine too slow for the original to start the usual way in any attempt has compared
-  // nothing in those terminals: that is not a pass.
-  if (slowStarts.length > 2) errors.push(`the original started slowly in every attempt of ${slowStarts.length} profiles (${slowStarts.join(", ")}): this machine is too slow to compare terminals without explicit widths`)
   for (const item of notes) console.error("note: " + item)
   for (const item of [...new Set(deliberate)]) console.error("deliberate: " + item)
   for (const item of differences) console.error("DIFFERENCE: " + item)
