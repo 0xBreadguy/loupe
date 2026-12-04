@@ -21,6 +21,10 @@
 // the original draws differently depending on when its answers arrive, and that is the one arrival a
 // terminal can give it every time (see "The original's start").
 //
+// What it prints, besides the notes: `CAPS-SUMMARY compared=N skipped=M` for the scenarios both
+// programs ran in, then one line of JSON. Any scenario not compared fails the gate, so a pass always
+// says `skipped=0`.
+//
 // Scratch files (the demo database and its copies, a few MB) go under TMPDIR, as in the other gates.
 // Other knobs, for looking by hand: T3_CAPS_KEYS (a JSON array of input to send instead of the
 // default keys), T3_CAPS_KEEP=<dir> (keep the bytes each program wrote), T3_CAPS_SHOW=<n> (list n
@@ -866,6 +870,8 @@ function everOn(r: Run): number[] {
 // is in full, with everything known, as the Rust build's only one is. What the first drawing leaves
 // behind is in compareGrids. An empty first frame now means the rule above no longer holds, and is an
 // error.
+const scenariosCompared: string[] = []
+const scenariosNotCompared: string[] = []
 function emptyFirstFrame(raw: Buffer): boolean {
   const from = raw.indexOf("\x1b[?2026h")
   if (from < 0) return false
@@ -878,16 +884,23 @@ async function scenario(profileName: string, keys: string[], input: string[] = [
   const profile = PROFILES[profileName]!
   const [node, rust] = await Promise.all([runProgram("node", profileName, keys, input), runProgram("rust", profileName, keys, input)])
   for (const r of [node, rust]) if (r.error) errors.push(`${label} ${r.side}: ${r.error}`)
-  if (node.error || rust.error) return { node, rust }
+  // Every way out of here before the cells are compared is an error or a difference: none is a pass.
+  if (node.error || rust.error) {
+    scenariosNotCompared.push(label)
+    return { node, rust }
+  }
   if (emptyFirstFrame(rust.raw)) differences.push(`${label}: Rust drew an empty first frame`)
   if (emptyFirstFrame(node.raw)) {
+    scenariosNotCompared.push(label)
     errors.push(`${label}: the original drew an empty frame before the dashboard, with no answer sent to it before its first frame (see "The original's start"); its cells were not compared`)
     return { node, rust }
   }
   if (node.snapshots.length !== rust.snapshots.length) {
+    scenariosNotCompared.push(label)
     differences.push(`${label}: ${node.snapshots.length} settled screens from the original, ${rust.snapshots.length} from Rust`)
     return { node, rust }
   }
+  scenariosCompared.push(label)
   // Blank cells' foregrounds are let through only where they can differ without anything to see:
   // cluster titles, in a terminal without explicit widths.
   node.snapshots.forEach((s, i) => compareGrids(`${label} ${s.step}`, s.grid, rust.snapshots[i]!.grid, "original", "rust", true, clusterTally !== null && !profile.osc66))
@@ -1391,6 +1404,9 @@ async function main() {
 }
 
 function finish() {
+  // A scenario whose cells were not compared has an error or a difference of its own, so it can
+  // never pass; this says so in one place, before the errors are counted.
+  if (scenariosNotCompared.length) errors.push(`${scenariosNotCompared.length} of ${scenariosCompared.length + scenariosNotCompared.length} scenarios were not compared: ${scenariosNotCompared.join(", ")}`)
   const report = {
     version: 2,
     cases,
@@ -1402,11 +1418,15 @@ function finish() {
     open_cluster_cells: clusterCells,
     blank_foreground_cells_let_through: blankForegroundCells,
     cluster_cells_seen: clusterCellsSeen,
+    scenarios_compared: scenariosCompared.length,
+    scenarios_not_compared: scenariosNotCompared.length,
   }
   for (const item of notes) console.error("note: " + item)
   for (const item of [...new Set(deliberate)]) console.error("deliberate: " + item)
   for (const item of differences) console.error("DIFFERENCE: " + item)
   for (const item of errors) console.error("ERROR: " + item)
+  // For CI to assert on: the scenarios both programs ran in, and how many of them were not compared.
+  console.log(`CAPS-SUMMARY compared=${scenariosCompared.length} skipped=${scenariosNotCompared.length}${scenariosNotCompared.length ? ` skipped_scenarios=${JSON.stringify(scenariosNotCompared)}` : ""}`)
   console.log(JSON.stringify(report))
   rmSync(work, { recursive: true, force: true })
   if (differences.length || errors.length) process.exit(1)
