@@ -7213,7 +7213,15 @@ pub fn spawn(
     interval: Duration,
     wake: impl Fn() + Send + 'static,
 ) -> Handle {
-    spawn_inner(path, None, interval, wake)
+    spawn_inner(path, None, interval, std::convert::identity, wake)
+}
+/// A background observer that keeps only the status projection.
+pub fn spawn_status(
+    path: impl AsRef<Path>,
+    interval: Duration,
+    wake: impl Fn() + Send + 'static,
+) -> Handle {
+    spawn_inner(path, None, interval, Reader::status_only, wake)
 }
 pub fn spawn_with_reader(
     path: impl AsRef<Path>,
@@ -7221,12 +7229,13 @@ pub fn spawn_with_reader(
     interval: Duration,
     wake: impl Fn() + Send + 'static,
 ) -> Handle {
-    spawn_inner(path, Some(reader), interval, wake)
+    spawn_inner(path, Some(reader), interval, std::convert::identity, wake)
 }
 fn spawn_inner(
     path: impl AsRef<Path>,
     initial: Option<Reader>,
     interval: Duration,
+    configure: impl Fn(Reader) -> Reader + Send + 'static,
     wake: impl Fn() + Send + 'static,
 ) -> Handle {
     let path = path.as_ref().to_owned();
@@ -7249,7 +7258,8 @@ fn spawn_inner(
             let result = match reader.as_mut() {
                 Some(r) => Reader::poll(r, crate::clock::wall_now()),
                 None => match Reader::open(&path) {
-                    Ok(mut r) => {
+                    Ok(r) => {
+                        let mut r = configure(r);
                         let result = r.poll(crate::clock::wall_now());
                         reader = Some(r);
                         result
