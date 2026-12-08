@@ -4800,6 +4800,11 @@ mod cache {
             if linked.len() != count || self.shells.len() < count {
                 return false;
             }
+            // `link_structure` builds remote placeholders from the delegates in thread
+            // order: the first delegate names the placeholder.
+            if self.shells[count..].iter().any(|shell| shell.reference_only.is_some()) {
+                return false;
+            }
             let mut at: HashMap<&str, usize> = HashMap::with_capacity(count);
             for (index, shell) in self.shells[..count].iter().enumerate() {
                 if shell.id != shell.thread_id || shell.reference_only.is_some() {
@@ -5258,8 +5263,18 @@ mod cache {
                 if !structural && self.thread_order != self.shells_order {
                     if self.reorder_threads() {
                         let reordering = source::timing::phase("shell_reorder");
-                        self.routes = Some(Arc::new(self.build_routes(sub_order.as_ref())?));
+                        let routes = self.build_routes(sub_order.as_ref())?;
                         drop(reordering);
+                        // The first shell wins a provider id or a subagent alias. When the
+                        // move hands one to another agent, the relink below retargets rows.
+                        if routes.native == old_routes.native
+                            && routes.aliases == old_routes.aliases
+                            && routes.sub_ids == old_routes.sub_ids
+                        {
+                            self.routes = Some(Arc::new(routes));
+                        } else {
+                            structural = true;
+                        }
                     } else {
                         structural = true;
                     }

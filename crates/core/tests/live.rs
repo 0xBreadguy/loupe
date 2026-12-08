@@ -944,6 +944,81 @@ fn a_thread_that_only_moves_in_the_index_order_is_reordered_not_relinked() {
     assert!(child.wait().unwrap().success());
 }
 
+/// Threads under the partial thread index whose updated_at moves them in the scan order.
+fn scan_ordered_db() -> Db {
+    let mut db = Db::new();
+    db.migrate(
+        "ActiveShellIndex",
+        "CREATE INDEX orchestration_v2_projection_threads_active_shell_idx
+            ON orchestration_v2_projection_threads(updated_at, thread_id, project_id)
+            WHERE deleted_at IS NULL AND archived_at IS NULL",
+    );
+    db
+}
+fn move_in_scan(db: &mut Db, id: &str, step: u64, at: &str) {
+    db.touch(id, step, &format!("UPDATE orchestration_v2_projection_threads SET updated_at='{at}' WHERE thread_id='{id}'"));
+}
+
+/// The first delegate names a shared remote placeholder. When the other one moves in
+/// front, the placeholder takes its title, as a relink gives it.
+#[test]
+fn a_move_that_renames_a_shared_remote_parent_relinks() {
+    use serde_json::json;
+    let mut db = scan_ordered_db();
+    for (step, id) in ["a", "b"].into_iter().enumerate() {
+        let from = json!({"environmentId": "machine-b", "threadId": "absent", "title": format!("Named by {id}")});
+        db.thread(id, step as u64, json!({"delegatedFrom": from}));
+    }
+    move_in_scan(&mut db, "a", 2, "2026-11-12T10:00:00.000Z");
+    move_in_scan(&mut db, "b", 3, "2026-11-12T10:30:00.000Z");
+    let mut reader = Reader::open(&db.path).unwrap().with_self_check(true);
+    let mut prev = None;
+    let title = |u: &loupe_core::live::Update| {
+        u.snapshot.agents.iter().find(|a| a.reference_only == Some(true)).unwrap().title.clone()
+    };
+    assert_eq!(title(&poll(&mut reader, &db, NOW, &mut prev)), "Named by a");
+    move_in_scan(&mut db, "a", 4, "2026-11-12T11:00:00.000Z");
+    let u = poll(&mut reader, &db, NOW, &mut prev);
+    assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
+    assert_eq!(title(&u), "Named by b");
+}
+
+/// Two child threads read one provider; the first shell gets its history. When the
+/// other one moves in front, the history moves with the route.
+#[test]
+fn a_move_that_hands_a_provider_to_another_child_relinks() {
+    let mut db = scan_ordered_db();
+    support::parent_provider_child(&mut db);
+    db.write("child2", 2);
+    db.db.execute_batch(r#"
+        INSERT INTO orchestration_v2_projection_subagents
+          (subagent_id,thread_id,run_id,parent_node_id,provider,child_thread_id,origin,status,updated_at,payload_json)
+          VALUES('s2','parent','r','n','codex','child2','native','running','',
+          '{"id":"s2","threadId":"parent","runId":"r","childThreadId":"child2","status":"running"}');
+        INSERT INTO orchestration_v2_projection_runs
+          (run_id,thread_id,ordinal,provider,provider_thread_id,status,requested_at,payload_json)
+          VALUES('rc','child',1,'codex','shared','running','2026-11-12T11:10:00.000Z',
+          '{"id":"rc","threadId":"child","providerThreadId":"shared","status":"running","startedAt":"2026-11-12T11:10:00.000Z"}'),
+          ('rc2','child2',1,'codex','shared','running','2026-11-12T11:10:00.000Z',
+          '{"id":"rc2","threadId":"child2","providerThreadId":"shared","status":"running","startedAt":"2026-11-12T11:10:00.000Z"}');
+        INSERT INTO orchestration_v2_projection_provider_threads
+          (provider_thread_id,thread_id,provider,status,updated_at,payload_json)
+          VALUES('shared','child','codex','running','','{"id":"shared"}');
+        INSERT INTO orchestration_v2_projection_provider_turns
+          (provider_turn_id,thread_id,provider_thread_id,node_id,ordinal,status,started_at,payload_json)
+          VALUES('shared-turn','child','shared','m',1,'running','2026-11-12T11:10:00.000Z',
+          '{"providerThreadId":"shared","model":"shared-model","tokenUsage":{"usedTokens":5,"maxTokens":100}}');
+    "#).unwrap();
+    move_in_scan(&mut db, "child", 3, "2026-11-12T10:00:00.000Z");
+    move_in_scan(&mut db, "child2", 4, "2026-11-12T10:30:00.000Z");
+    let mut reader = Reader::open(&db.path).unwrap().with_self_check(true);
+    let mut prev = None;
+    poll(&mut reader, &db, NOW, &mut prev);
+    move_in_scan(&mut db, "child", 5, "2026-11-12T11:00:00.000Z");
+    let u = poll(&mut reader, &db, NOW, &mut prev);
+    assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
+}
+
 #[test]
 fn request_encounter_order_tracks_predicated_index_slices_and_scans() {
     use rusqlite::params;
