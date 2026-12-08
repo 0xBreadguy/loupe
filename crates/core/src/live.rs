@@ -2176,10 +2176,43 @@ mod cache {
     /// the thread-run index for `run_id IS NULL` (`thread_id`, then `rowid`). The
     /// LIMIT sorter keeps that encounter order for equal sort keys, including at
     /// the cut. A plain scan encounters `rowid` order. Anything else is unproved.
+    /// Newer T3 schemas have more turn-item indexes, and SQLite may walk branch 2
+    /// through one of them instead: see `RunlessWalk`.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(super) enum ItemOrder {
         Rowid,
-        RunOr { run_index: String, thread_index: String },
+        RunOr { run_index: String, thread_index: String, runless: RunlessWalk },
+    }
+    /// How branch 2 of the item query (`run_id IS NULL AND thread_id IN (…)`) meets its rows.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum RunlessWalk {
+        /// `(thread_id, run_id)`: by thread, then rowid.
+        Thread,
+        /// `(thread_id, type, status)`: by thread, type and status, then rowid.
+        ThreadType,
+        /// `(run_id, ordinal)` on `run_id IS NULL`: by ordinal, then rowid, every thread
+        /// together. Ties share their ordinal, so rowid alone orders them.
+        NullRun,
+    }
+    /// The index's key columns, if each is ascending with the BINARY collation.
+    fn ascending_keys(db: &Connection, index: &str) -> Option<Vec<String>> {
+        let mut stmt = db.prepare(&format!("PRAGMA index_xinfo(\"{index}\")")).ok()?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })
+            .ok()?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .ok()?;
+        rows.into_iter()
+            .filter(|row| row.3 == 1)
+            .map(|(name, desc, coll, _)| (desc == 0 && coll == "BINARY").then_some(name).flatten())
+            .collect()
     }
     pub(super) fn item_order(db: &Connection, runs: usize, threads: usize) -> Option<ItemOrder> {
         let table = "orchestration_v2_projection_turn_items";
@@ -2235,15 +2268,28 @@ mod cache {
                 == format!("SEARCH {table} USING INDEX {index} {constraint}")
         };
         let run_index = "orchestration_v2_projection_turn_items_run_ordinal_idx";
-        let thread_index = "orchestration_v2_projection_turn_items_thread_run_idx";
-        if !search(&rows[2].2, run_index, "(run_id=?)")
-            || !search(&rows[4].2, thread_index, "(thread_id=? AND run_id=?)")
-        {
+        if !search(&rows[2].2, run_index, "(run_id=?)") {
             return None;
         }
+        let thread_run = "orchestration_v2_projection_turn_items_thread_run_idx";
+        let thread_type = "orchestration_v2_projection_turn_items_thread_type_idx";
+        let (thread_index, runless) = if search(&rows[4].2, thread_run, "(thread_id=? AND run_id=?)") {
+            (thread_run, RunlessWalk::Thread)
+        } else if search(&rows[4].2, thread_type, "(thread_id=? AND type=?)")
+            && ascending_keys(db, thread_type)? == ["thread_id", "type", "status"]
+        {
+            (thread_type, RunlessWalk::ThreadType)
+        } else if search(&rows[4].2, run_index, "(run_id=?)")
+            && ascending_keys(db, run_index)? == ["run_id", "ordinal"]
+        {
+            (run_index, RunlessWalk::NullRun)
+        } else {
+            return None;
+        };
         Some(ItemOrder::RunOr {
             run_index: run_index.into(),
             thread_index: thread_index.into(),
+            runless,
         })
     }
     /// Span query has no `ORDER BY`. On this schema both the oracle `IN` search
@@ -2333,7 +2379,18 @@ mod cache {
         ordinal: Reverse<i64>,
         branch: u8,
         group: Arc<str>,
+        kind: Arc<str>,
+        status: Arc<str>,
         rowid: i64,
+    }
+    /// Where branch 2 meets a runless row before its rowid: its group (the thread_id
+    /// column, which is also the item's thread id), then type and status.
+    fn runless_place(walk: RunlessWalk, owner: &Arc<str>, item: &Item) -> (Arc<str>, Arc<str>, Arc<str>) {
+        match walk {
+            RunlessWalk::Thread => (Arc::clone(owner), blank(), blank()),
+            RunlessWalk::ThreadType => (Arc::clone(owner), Arc::clone(&item.kind), Arc::clone(&item.status)),
+            RunlessWalk::NullRun => (blank(), blank(), blank()),
+        }
     }
     fn item_key(mode: Option<&ItemOrder>, row: &Row) -> ItemKey {
         let Data::Item(v) = &row.data else {
@@ -2342,26 +2399,28 @@ mod cache {
                 ordinal: Reverse(0),
                 branch: 0,
                 group: blank(),
+                kind: blank(),
+                status: blank(),
                 rowid: row.id,
             };
         };
-        let (branch, group) = match mode {
-            Some(ItemOrder::RunOr { .. }) => {
+        let (branch, (group, kind, status)) = match mode {
+            Some(ItemOrder::RunOr { runless, .. }) => {
                 match v.run_id.as_ref().filter(|id| !id.is_empty()) {
-                    // Branch 1 of the OR walks selected runs by run id. Branch 2
-                    // walks runless rows by the thread_id column, which is also
-                    // the item's thread id.
-                    Some(run) => (0, Arc::clone(run)),
-                    None => (1, Arc::clone(&row.owner)),
+                    // Branch 1 of the OR walks selected runs by run id.
+                    Some(run) => (0, (Arc::clone(run), blank(), blank())),
+                    None => (1, runless_place(*runless, &row.owner, v)),
                 }
             }
-            _ => (0, blank()),
+            _ => (0, (blank(), blank(), blank())),
         };
         ItemKey {
             updated: Reverse(v.updated_at.clone()),
             ordinal: Reverse(v.ordinal),
             branch,
             group,
+            kind,
+            status,
             rowid: row.id,
         }
     }
@@ -3428,7 +3487,7 @@ mod cache {
             .then_some(item_order)
             .flatten();
             match &item_order {
-                Some(ItemOrder::RunOr { .. }) => items.sort_by(|(a, ra), (b, rb)| {
+                Some(ItemOrder::RunOr { runless, .. }) => items.sort_by(|(a, ra), (b, rb)| {
                     b.updated_at
                         .cmp(&a.updated_at)
                         .then(b.ordinal.cmp(&a.ordinal))
@@ -3439,9 +3498,9 @@ mod cache {
                                     .as_ref()
                                     .is_some_and(|id| run_ids.contains(id.as_ref()))
                                 {
-                                    (0u8, item.run_id.clone().unwrap_or_else(blank))
+                                    (0u8, (item.run_id.clone().unwrap_or_else(blank), blank(), blank()))
                                 } else {
-                                    (1u8, Arc::clone(&row.owner))
+                                    (1u8, runless_place(*runless, &row.owner, item))
                                 }
                             };
                             let (branch_a, group_a) = place(a, ra);
@@ -7524,6 +7583,7 @@ mod privacy_tests {
             Some(cache::ItemOrder::RunOr {
                 run_index: "orchestration_v2_projection_turn_items_run_ordinal_idx".into(),
                 thread_index: "orchestration_v2_projection_turn_items_thread_run_idx".into(),
+                runless: cache::RunlessWalk::Thread,
             })
         );
         assert_eq!(cache::item_order(&db.db, 0, 0), cache::item_order(&db.db, 2, 1));

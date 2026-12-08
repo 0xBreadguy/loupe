@@ -1561,6 +1561,131 @@ fn item_timestamp_ordinal_ties_follow_the_proved_or_order() {
     assert_eq!(item_labels(&scan.snapshot, "a").len(), 500);
 }
 
+/// Newer T3 schemas add `(thread_id, type, status)` on turn items. With it, SQLite walks
+/// the item query's runless branch through that index, or through the run-ordinal index
+/// on `run_id IS NULL`, depending on how many runs and threads the query names.
+const THREAD_TYPE_INDEX: &str = "CREATE INDEX orchestration_v2_projection_turn_items_thread_type_idx
+    ON orchestration_v2_projection_turn_items(thread_id, type, status)";
+
+fn put_item(db: &Db, rowid: i64, thread: &str, run: Option<&str>, kind: &str, status: &str, title: &str) {
+    db.db
+        .execute(
+            "INSERT INTO orchestration_v2_projection_turn_items(rowid,turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json) VALUES(?,?,?,?,0,?,?,'2026-11-12T12:00:00.000Z',?)",
+            rusqlite::params![
+                rowid,
+                format!("{thread}-{rowid}"),
+                thread,
+                run,
+                kind,
+                status,
+                format!(r#"{{"title":"{title}","input":"synthetic"}}"#)
+            ],
+        )
+        .unwrap();
+}
+
+fn add_run(db: &Db, owner: &str) {
+    db.db
+        .execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json) VALUES(?,?,1,'codex','running','2026-11-12T12:00:00.000Z',?)",
+            rusqlite::params![
+                format!("run-{owner}"),
+                owner,
+                format!(r#"{{"id":"run-{owner}","threadId":"{owner}","status":"running"}}"#)
+            ],
+        )
+        .unwrap();
+}
+
+fn runless_index(db: &Db, runs: usize, threads: usize) -> String {
+    let marks = |n: usize| vec!["?"; n].join(",");
+    let sql = format!(
+        "EXPLAIN QUERY PLAN SELECT rowid FROM orchestration_v2_projection_turn_items WHERE (run_id IN ({}) OR (run_id IS NULL AND thread_id IN ({}))) AND type IN ('command_execution') ORDER BY updated_at DESC,ordinal DESC LIMIT 3000",
+        marks(runs),
+        marks(threads)
+    );
+    let mut stmt = db.db.prepare(&sql).unwrap();
+    let plans: Vec<String> = stmt
+        .query_map(rusqlite::params_from_iter(vec![""; runs + threads]), |r| r.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    plans[4].clone()
+}
+
+#[test]
+fn runless_items_follow_the_thread_type_index_walk() {
+    let mut db = Db::new();
+    db.migrate("ThreadTypeIndex", THREAD_TYPE_INDEX);
+    db.write("a", 0);
+    db.write("m", 1);
+    add_run(&db, "a");
+    assert!(runless_index(&db, 1, 1).contains("thread_type_idx (thread_id=? AND type=?)"));
+    // Tied runless rows whose rowid order is the reverse of (type, status) order.
+    for (rowid, kind, status) in [
+        (10, "web_search", "completed"),
+        (11, "file_change", "failed"),
+        (12, "file_change", "completed"),
+        (13, "command_execution", "failed"),
+        (14, "command_execution", "completed"),
+    ] {
+        put_item(&db, rowid, "m", None, kind, status, &format!("{kind}/{status}"));
+    }
+    put_item(&db, 20, "a", Some("run-a"), "command_execution", "completed", "a");
+    let mut reader = Reader::open(&db.path).unwrap().with_self_check(true);
+    let mut prev = None;
+    poll(&mut reader, &db, NOW, &mut prev);
+    db.write("m", 10);
+    db.write("a", 11);
+    let u = poll(&mut reader, &db, NOW, &mut prev);
+    assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
+    assert_eq!(
+        item_labels(&u.snapshot, "m"),
+        [
+            "command_execution/completed",
+            "command_execution/failed",
+            "file_change/completed",
+            "file_change/failed",
+            "web_search/completed"
+        ]
+    );
+}
+
+#[test]
+fn runless_items_follow_the_null_run_index_walk_at_the_cap() {
+    let mut db = Db::new();
+    db.migrate("ThreadTypeIndex", THREAD_TYPE_INDEX);
+    for (step, owner) in ["z", "a", "b", "m"].iter().enumerate() {
+        db.write(owner, step as u64);
+    }
+    add_run(&db, "z");
+    add_run(&db, "a");
+    assert!(runless_index(&db, 2, 2).contains("run_ordinal_idx (run_id=?)"));
+    let tx = db.db.unchecked_transaction().unwrap();
+    // Runless m has the lowest rowids, runless b the next. A walk by thread would meet
+    // b first; the walk over run_id IS NULL meets every runless row by rowid.
+    for i in 0..1500 {
+        put_item(&db, 1 + i, "m", None, "command_execution", "completed", &format!("m-{i:04}"));
+    }
+    for i in 0..2000 {
+        put_item(&db, 2001 + i, "b", None, "command_execution", "completed", &format!("b-{i:04}"));
+    }
+    put_item(&db, 5000, "a", Some("run-a"), "command_execution", "completed", "a");
+    put_item(&db, 5001, "z", Some("run-z"), "command_execution", "completed", "z");
+    tx.commit().unwrap();
+    let mut reader = Reader::open(&db.path).unwrap().with_self_check(true);
+    let mut prev = None;
+    poll(&mut reader, &db, NOW, &mut prev);
+    for (step, owner) in ["z", "a", "b", "m"].iter().enumerate() {
+        db.write(owner, 10 + step as u64);
+    }
+    let u = poll(&mut reader, &db, NOW, &mut prev);
+    assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
+    // Both runs first (branch 1), then the runless rows by rowid up to the 3,000 cap.
+    assert_eq!(item_labels(&u.snapshot, "m").len(), 1500);
+    assert_eq!(item_labels(&u.snapshot, "b").len(), 1498);
+}
+
 fn span_starts(snapshot: &Snapshot, id: &str) -> Vec<f64> {
     snapshot
         .agents
