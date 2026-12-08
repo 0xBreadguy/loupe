@@ -801,6 +801,82 @@ fn subagent_encounter_order_tracks_index_slices_and_scans() {
     );
 }
 
+/// Newer T3 schemas index the active threads with a partial index whose WHERE is the
+/// active-thread filter. SQLite then scans that index in place of the table, so the
+/// reference meets the threads in index order, not in rowid order.
+#[test]
+fn active_thread_partial_index_scan_stays_incremental() {
+    let mut db = Db::new();
+    // Rowid order z, a, m; index order by updated_at is z, m, a.
+    for (n, (owner, updated)) in [
+        ("z", "2026-11-12T10:00:00.000Z"),
+        ("a", "2026-11-12T12:00:00.000Z"),
+        ("m", "2026-11-12T11:00:00.000Z"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        db.write(owner, n as u64);
+        db.db
+            .execute(
+                "UPDATE orchestration_v2_projection_threads SET updated_at=? WHERE thread_id=?",
+                [updated, owner],
+            )
+            .unwrap();
+    }
+    db.migrate(
+        "ActiveShellIndex",
+        "CREATE INDEX orchestration_v2_projection_threads_active_shell_idx
+            ON orchestration_v2_projection_threads(updated_at, thread_id, project_id)
+            WHERE deleted_at IS NULL AND archived_at IS NULL",
+    );
+    let plan: String = db
+        .db
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL",
+            [],
+            |r| r.get(3),
+        )
+        .unwrap();
+    assert!(plan.contains("USING INDEX orchestration_v2_projection_threads_active_shell_idx"), "{plan}");
+    let mut reader = Reader::open(&db.path).unwrap().with_self_check(true);
+    let mut prev = None;
+    poll(&mut reader, &db, NOW, &mut prev);
+    for step in 10..14 {
+        db.write("m", step);
+        let u = poll(&mut reader, &db, NOW, &mut prev);
+        assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
+    }
+    // Moving a thread to the end of the index order, and archiving one, change which
+    // rows the index scan meets and in what order.
+    db.touch(
+        "z",
+        20,
+        "UPDATE orchestration_v2_projection_threads SET updated_at='2026-11-12T13:00:00.000Z' WHERE thread_id='z'",
+    );
+    let u = poll(&mut reader, &db, NOW, &mut prev);
+    assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
+    db.touch(
+        "a",
+        21,
+        "UPDATE orchestration_v2_projection_threads SET archived_at='2026-11-12T13:30:00.000Z' WHERE thread_id='a'",
+    );
+    let u = poll(&mut reader, &db, NOW, &mut prev);
+    assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
+    assert_eq!(u.snapshot.agents.len(), 2);
+    // A partial index with any other WHERE says nothing about the active rows.
+    db.migrate(
+        "OtherPartialIndex",
+        "DROP INDEX orchestration_v2_projection_threads_active_shell_idx;
+         CREATE INDEX synthetic_threads_unarchived
+            ON orchestration_v2_projection_threads(updated_at, thread_id)
+            WHERE archived_at IS NULL",
+    );
+    poll(&mut reader, &db, NOW, &mut prev);
+    db.write("m", 30);
+    poll(&mut reader, &db, NOW, &mut prev);
+}
+
 #[test]
 fn request_encounter_order_tracks_predicated_index_slices_and_scans() {
     use rusqlite::params;
