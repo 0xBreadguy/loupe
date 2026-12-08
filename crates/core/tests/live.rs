@@ -864,17 +864,6 @@ fn active_thread_partial_index_scan_stays_incremental() {
     let u = poll(&mut reader, &db, NOW, &mut prev);
     assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
     assert_eq!(u.snapshot.agents.len(), 2);
-    // A partial index with any other WHERE says nothing about the active rows.
-    db.migrate(
-        "OtherPartialIndex",
-        "DROP INDEX orchestration_v2_projection_threads_active_shell_idx;
-         CREATE INDEX synthetic_threads_unarchived
-            ON orchestration_v2_projection_threads(updated_at, thread_id)
-            WHERE archived_at IS NULL",
-    );
-    poll(&mut reader, &db, NOW, &mut prev);
-    db.write("m", 30);
-    poll(&mut reader, &db, NOW, &mut prev);
 }
 
 #[test]
@@ -1617,8 +1606,21 @@ fn runless_index(db: &Db, runs: usize, threads: usize) -> String {
 fn runless_items_follow_the_thread_type_index_walk() {
     let mut db = Db::new();
     db.migrate("ThreadTypeIndex", THREAD_TYPE_INDEX);
+    // T3's active-thread index too, with an index order that is not rowid order.
+    db.migrate(
+        "ActiveShellIndex",
+        "CREATE INDEX orchestration_v2_projection_threads_active_shell_idx
+            ON orchestration_v2_projection_threads(updated_at, thread_id, project_id)
+            WHERE deleted_at IS NULL AND archived_at IS NULL",
+    );
     db.write("a", 0);
     db.write("m", 1);
+    db.db
+        .execute_batch(
+            "UPDATE orchestration_v2_projection_threads SET updated_at='2026-11-12T12:00:00.000Z' WHERE thread_id='a';
+             UPDATE orchestration_v2_projection_threads SET updated_at='2026-11-12T11:00:00.000Z' WHERE thread_id='m';",
+        )
+        .unwrap();
     add_run(&db, "a");
     assert!(runless_index(&db, 1, 1).contains("thread_type_idx (thread_id=? AND type=?)"));
     // Tied runless rows whose rowid order is the reverse of (type, status) order.
@@ -1649,6 +1651,27 @@ fn runless_items_follow_the_thread_type_index_walk() {
             "web_search/completed"
         ]
     );
+    // One more run and one more runless thread move SQLite to the run-ordinal walk,
+    // which meets m's rows by rowid. m is untouched: only a full read reorders them.
+    add_run(&db, "z");
+    db.write("z", 20);
+    db.write("b", 21);
+    assert!(runless_index(&db, 2, 2).contains("run_ordinal_idx (run_id=?)"));
+    let u = poll(&mut reader, &db, NOW, &mut prev);
+    assert_eq!(u.served, Served::Full);
+    assert_eq!(
+        item_labels(&u.snapshot, "m"),
+        [
+            "web_search/completed",
+            "file_change/failed",
+            "file_change/completed",
+            "command_execution/failed",
+            "command_execution/completed"
+        ]
+    );
+    db.write("z", 22);
+    let u = poll(&mut reader, &db, NOW, &mut prev);
+    assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
 }
 
 #[test]

@@ -118,6 +118,10 @@ pub enum FallbackReason {
     DuplicateNodeId,
     MultipleRequests,
     ItemTimestampOrdinalTie,
+    /// SQLite now meets the item query's rows in another proved order, as when the
+    /// number of runs and threads it names moves it to another index. An agent whose
+    /// rows kept their place in the cap may still have them in another order.
+    ItemOrderChanged,
     EventTimestampTie,
     PlanTimestampTie,
     MultipleSpans,
@@ -3273,6 +3277,10 @@ mod cache {
             if !self.idx.ready {
                 return Err(FallbackReason::CacheUnavailable);
             }
+            // This assembler meets the threads in rowid order only.
+            if self.thread_order.is_some() {
+                return Err(FallbackReason::ThreadScanPlan);
+            }
             let selection = source::timing::phase("cache_selection");
             let rows = |n: usize| self.tables[n].rows.values().collect::<Vec<_>>();
             let threads: Vec<_> = rows(0)
@@ -4264,10 +4272,12 @@ mod cache {
                 self.idx.plans.insert(key, id);
             }
         }
-        fn align_items(&mut self, mode: Option<ItemOrder>) {
+        /// True when the mode replaced a different known one.
+        fn align_items(&mut self, mode: Option<ItemOrder>) -> bool {
             if self.idx.item_mode_known && self.idx.item_mode == mode {
-                return;
+                return false;
             }
+            let moved = self.idx.item_mode_known;
             let ids: Vec<i64> = self.idx.item_ids.iter().copied().collect();
             self.idx.items.clear();
             self.idx.item_ids.clear();
@@ -4285,6 +4295,7 @@ mod cache {
                 self.idx.items.insert(key);
             }
             self.idx.item_prefix = self.idx.items.iter().take(3000).cloned().collect();
+            moved
         }
         /// Active subagent rows in the oracle's encounter order.
         fn ordered_subs(&self, sub_order: Option<&EncounterOrder>) -> Result<Vec<&Row>, FallbackReason> {
@@ -5117,7 +5128,9 @@ mod cache {
             let selection = source::timing::phase("cache_selection");
             self.align_events(event_order.clone());
             self.align_plans(plan_order.clone());
-            self.align_items(item_order.clone());
+            if self.align_items(item_order.clone()) {
+                return Err(FallbackReason::ItemOrderChanged);
+            }
             if item_order.is_none() && self.idx.item_ties() {
                 return Err(FallbackReason::ItemTimestampOrdinalTie);
             }
