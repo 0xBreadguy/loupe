@@ -4801,9 +4801,21 @@ mod cache {
                 return false;
             }
             // `link_structure` builds remote placeholders from the delegates in thread
-            // order: the first delegate names the placeholder.
+            // order: the first delegate names the placeholder. Their order must hold.
             if self.shells[count..].iter().any(|shell| shell.reference_only.is_some()) {
-                return false;
+                let delegates = |rowids: &[i64]| -> Vec<i64> {
+                    rowids
+                        .iter()
+                        .copied()
+                        .filter(|rowid| {
+                            matches!(self.tables[0].rows.get(rowid).map(|row| &row.data),
+                                Some(Data::Thread(thread)) if thread.data.has_delegated_from_ref())
+                        })
+                        .collect()
+                };
+                if delegates(order) != delegates(linked) {
+                    return false;
+                }
             }
             let mut at: HashMap<&str, usize> = HashMap::with_capacity(count);
             for (index, shell) in self.shells[..count].iter().enumerate() {

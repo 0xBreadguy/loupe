@@ -880,8 +880,10 @@ fn a_thread_that_only_moves_in_the_index_order_is_reordered_not_relinked() {
             WHERE deleted_at IS NULL AND archived_at IS NULL",
     );
     // A parent with a child thread and a subagent built from its row, which follows
-    // the thread shells in the agent list, and two plain threads.
+    // the thread shells in the agent list, a delegate of a remote parent, whose
+    // placeholder follows them too, and two plain threads.
     support::parent_provider_child(&mut db);
+    db.thread("delegate", 1, serde_json::json!({"delegatedFrom": {"environmentId": "machine-b", "threadId": "remote"}}));
     db.db.execute_batch(r#"
         INSERT INTO orchestration_v2_projection_subagents
           (subagent_id,thread_id,run_id,parent_node_id,provider,origin,status,updated_at,payload_json)
