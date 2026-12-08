@@ -4790,6 +4790,34 @@ mod cache {
             }
             Ok((shells, changed))
         }
+        /// Put the thread shells, which lead `shells`, in `thread_order`. False when the
+        /// shells are not exactly the threads that order names, in an index order.
+        fn reorder_threads(&mut self) -> bool {
+            let (Some(order), Some(linked)) = (&self.thread_order, &self.shells_order) else {
+                return false;
+            };
+            let count = order.len();
+            if linked.len() != count || self.shells.len() < count {
+                return false;
+            }
+            let mut at: HashMap<&str, usize> = HashMap::with_capacity(count);
+            for (index, shell) in self.shells[..count].iter().enumerate() {
+                if shell.id != shell.thread_id || shell.reference_only.is_some() {
+                    return false;
+                }
+                at.insert(shell.id.as_str(), index);
+            }
+            let mut moved = Vec::with_capacity(count);
+            for rowid in order {
+                let Some(index) = self.tables[0].rows.get(rowid).and_then(|row| at.remove(row.owner.as_ref())) else {
+                    return false;
+                };
+                moved.push(Arc::clone(&self.shells[index]));
+            }
+            self.shells.splice(..count, moved);
+            self.shells_order = self.thread_order.clone();
+            true
+        }
         fn thread_shell(&self, thread_id: &str, path: &Path) -> Result<crate::model::Agent, FallbackReason> {
             let Some(ids) = self.tables[0].owners.get(thread_id) else {
                 return Err(FallbackReason::CacheUnavailable);
@@ -5178,10 +5206,8 @@ mod cache {
                 let old_routes = Arc::clone(self.routes.as_ref().unwrap());
                 // A link change, or a node on a subagent's parent chain, can move
                 // agents, parents, kinds, aliases or remote placeholders.
-                // A thread that moved in SQLite's scan order moves its agent too.
                 let mut structural = changes.links
                     || projects_changed
-                    || self.thread_order != self.shells_order
                     || changes.nodes.iter().any(|id| old_routes.sub_chain.contains(id));
                 // Shells whose own inputs changed: the thread row, its runs, or
                 // the provider row or turns of the provider the shell reads.
@@ -5225,6 +5251,17 @@ mod cache {
                             dirty.insert(shell.id.clone());
                             self.shells[index] = shell;
                         }
+                    }
+                }
+                // A thread that only moved in SQLite's scan order moves its shell, and
+                // nothing else: the links are the same. Any other order change relinks.
+                if !structural && self.thread_order != self.shells_order {
+                    if self.reorder_threads() {
+                        let reordering = source::timing::phase("shell_reorder");
+                        self.routes = Some(Arc::new(self.build_routes(sub_order.as_ref())?));
+                        drop(reordering);
+                    } else {
+                        structural = true;
                     }
                 }
                 if structural {

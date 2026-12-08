@@ -866,6 +866,84 @@ fn active_thread_partial_index_scan_stays_incremental() {
     assert_eq!(u.snapshot.agents.len(), 2);
 }
 
+/// Under the partial index a touched thread moves in SQLite's scan order. When that is
+/// all that changed, the poll reorders the thread shells and does not relink them.
+#[test]
+fn a_thread_that_only_moves_in_the_index_order_is_reordered_not_relinked() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    let mut db = Db::new();
+    db.migrate(
+        "ActiveShellIndex",
+        "CREATE INDEX orchestration_v2_projection_threads_active_shell_idx
+            ON orchestration_v2_projection_threads(updated_at, thread_id, project_id)
+            WHERE deleted_at IS NULL AND archived_at IS NULL",
+    );
+    // A parent with a child thread and a subagent built from its row, which follows
+    // the thread shells in the agent list, and two plain threads.
+    support::parent_provider_child(&mut db);
+    db.db.execute_batch(r#"
+        INSERT INTO orchestration_v2_projection_subagents
+          (subagent_id,thread_id,run_id,parent_node_id,provider,origin,status,updated_at,payload_json)
+          VALUES('s2','parent','r','n','codex','native','running','',
+          '{"id":"s2","threadId":"parent","runId":"r","status":"running","title":"built from its row"}');
+    "#).unwrap();
+    db.write("x", 2);
+    db.write("y", 3);
+    let touch = |db: &mut Db, id: &str, step: u64, at: &str| {
+        db.touch(
+            id,
+            step,
+            &format!("UPDATE orchestration_v2_projection_threads SET updated_at='{at}' WHERE thread_id='{id}'"),
+        );
+    };
+    touch(&mut db, "y", 4, "2026-11-12T10:00:00.000Z");
+    touch(&mut db, "x", 5, "2026-11-12T10:30:00.000Z");
+
+    // In process: every poll matches the reference, and the changes are exact.
+    let mut reader = Reader::open(&db.path).unwrap().with_self_check(true);
+    let mut prev = None;
+    poll(&mut reader, &db, NOW, &mut prev);
+    for (step, (id, at)) in [("y", "2026-11-12T11:00:00.000Z"), ("parent", "2026-11-12T11:30:00.000Z"), ("x", "2026-11-12T11:45:00.000Z")]
+        .into_iter()
+        .enumerate()
+    {
+        touch(&mut db, id, 10 + step as u64, at);
+        let u = poll(&mut reader, &db, NOW, &mut prev);
+        assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
+    }
+
+    // Through the bench reader's profile: the move is a reorder, not a relink.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_loupe-core"))
+        .args(["--bench-reader-poll", "--db"])
+        .arg(&db.path)
+        .args(["--now-ms", "1794484800000", "--self-check"])
+        .env("LOUPE_READER_POLL_PROFILE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut next = |input: &mut std::process::ChildStdin| -> serde_json::Value {
+        input.write_all(b"\n").unwrap();
+        input.flush().unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    assert_eq!(next(&mut input)["served"], "Full");
+    touch(&mut db, "y", 20, "2026-11-12T12:00:00.000Z");
+    let moved = next(&mut input);
+    assert_eq!(moved["served"], "Incremental", "{moved}");
+    assert_eq!(moved["mismatches"], 0);
+    let phases = &moved["profile"]["phases_ns"];
+    assert!(phases.get("shell_reorder").is_some(), "{phases}");
+    assert!(phases.get("relink").is_none(), "{phases}");
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
 #[test]
 fn request_encounter_order_tracks_predicated_index_slices_and_scans() {
     use rusqlite::params;
