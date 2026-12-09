@@ -86,10 +86,17 @@ pub const TELEMETRY_USAGE: &str = "  --telemetry-check what T3 Code sends about 
                     (--json, --demo, --wide, --compact, --narrow, --theme)
 ";
 
+/// What `--help` adds for the Windows tray watcher: product-only, Windows-only.
+pub const TRAY_USAGE: &str = if cfg!(windows) {
+    "  --tray            watch T3 status and alerts from the Windows system tray\n"
+} else {
+    ""
+};
+
 /// `--help`: the original's text, and the theme and report options where they are on.
 pub fn usage(themes: bool) -> String {
     if themes {
-        format!("{USAGE}{THEME_USAGE}{RECAP_USAGE}{TOOLS_USAGE}{TRACE_USAGE}{TELEMETRY_USAGE}")
+        format!("{USAGE}{THEME_USAGE}{RECAP_USAGE}{TOOLS_USAGE}{TRACE_USAGE}{TELEMETRY_USAGE}{TRAY_USAGE}")
     } else {
         USAGE.to_owned()
     }
@@ -133,6 +140,8 @@ pub enum Command {
     Recap { database: Database, now: Option<f64>, period: recap::Which, json: bool, size: Option<recap_view::Size>, theme: Option<String> },
     /// `--telemetry-check`: read-only check of T3 Code telemetry config and opt-outs.
     TelemetryCheck { demo: bool, now: Option<f64>, json: bool, size: Option<recap_view::Size>, theme: Option<String> },
+    /// `--tray`: Windows notification-area watcher using the read-only status projection.
+    Tray { database: Database },
 }
 
 /// A usage error: `message`, a blank line, then [`USAGE`] on stderr, exiting 2.
@@ -317,6 +326,7 @@ pub fn parse_in(args: &[String], env: &Environment) -> Result<Command, UsageErro
     let mut version = false;
     let mut tools_flag = false;
     let mut telemetry_flag = false;
+    let mut tray_flag = false;
     let (mut json, mut wide, mut compact, mut narrow) = (false, false, false, false);
     let mut i = 0;
     let (mut trace, mut trace_target) = (false, None::<String>);
@@ -353,6 +363,7 @@ pub fn parse_in(args: &[String], env: &Environment) -> Result<Command, UsageErro
                 "--tools" if env.themes => boolean(&mut tools_flag)?,
                 // And Telemetry Check.
                 "--telemetry-check" if env.themes => boolean(&mut telemetry_flag)?,
+                "--tray" if env.themes => boolean(&mut tray_flag)?,
                 "--this-week" if env.themes => boolean(&mut this_week)?,
                 "--month" if env.themes => boolean(&mut month)?,
                 "--this-month" if env.themes => boolean(&mut this_month)?,
@@ -433,6 +444,31 @@ pub fn parse_in(args: &[String], env: &Environment) -> Result<Command, UsageErro
             origin,
         }
     };
+    if tray_flag {
+        if demo {
+            return Err(UsageError("--tray watches T3's database: leave out --demo".into()));
+        }
+        if recap
+            || tools_flag
+            || trace
+            || telemetry_flag
+            || once
+            || watch
+            || status
+            || this_week
+            || month
+            || this_month
+            || json
+            || wide
+            || compact
+            || narrow
+            || theme.is_some()
+            || calm
+        {
+            return Err(UsageError("--tray goes with --db only".into()));
+        }
+        return Ok(Command::Tray { database });
+    }
     if telemetry_flag {
         if explicit {
             return Err(UsageError(
@@ -782,8 +818,8 @@ pub fn headless() -> Result<bool, Box<dyn std::error::Error>> {
             Ok(true)
         }
         // The caller presents. A terminal presenter calls `ensure_terminal` first; a window
-        // does not need one.
-        Command::Interactive { .. } => Ok(false),
+        // or tray watcher does not need one.
+        Command::Interactive { .. } | Command::Tray { .. } => Ok(false),
     }
 }
 
@@ -1548,8 +1584,37 @@ mod tests {
             assert_eq!(parse_in(&args(&[flag]), &env("/tmp/home", None)), Err(UsageError(format!("Unknown option '{flag}'"))));
         }
         assert_eq!(usage(false), USAGE);
-        assert_eq!(usage(true), format!("{USAGE}{THEME_USAGE}{RECAP_USAGE}{TOOLS_USAGE}{TRACE_USAGE}{TELEMETRY_USAGE}"));
-        assert!(THEME_USAGE.lines().chain(RECAP_USAGE.lines()).chain(TRACE_USAGE.lines()).chain(TELEMETRY_USAGE.lines()).all(|l| l.chars().count() <= 80));
+        assert_eq!(usage(true), format!("{USAGE}{THEME_USAGE}{RECAP_USAGE}{TOOLS_USAGE}{TRACE_USAGE}{TELEMETRY_USAGE}{TRAY_USAGE}"));
+        assert!(THEME_USAGE.lines().chain(RECAP_USAGE.lines()).chain(TRACE_USAGE.lines()).chain(TELEMETRY_USAGE.lines()).chain(TRAY_USAGE.lines()).all(|l| l.chars().count() <= 80));
+    }
+
+    #[test]
+    fn tray_is_product_only_and_rejects_incompatible_flags() {
+        let themed = Environment { themes: true, ..env("/tmp/home", None) };
+        assert!(matches!(
+            parse_in(&args(&["--tray"]), &themed).unwrap(),
+            Command::Tray { database: Database::Path { origin: Origin::Default, .. } }
+        ));
+        assert!(matches!(
+            parse_in(&args(&["--tray", "--db", "/tmp/test.sqlite"]), &themed).unwrap(),
+            Command::Tray { database: Database::Path { origin: Origin::Db, .. } }
+        ));
+        assert_eq!(
+            parse_in(&args(&["--tray"]), &env("/tmp/home", None)),
+            Err(UsageError("Unknown option '--tray'".into()))
+        );
+        assert_eq!(
+            parse_in(&args(&["--tray", "--demo"]), &themed),
+            Err(UsageError("--tray watches T3's database: leave out --demo".into()))
+        );
+        assert_eq!(
+            parse_in(&args(&["--tray", "--recap"]), &themed),
+            Err(UsageError("--tray goes with --db only".into()))
+        );
+        assert_eq!(
+            parse_in(&args(&["--tray", "--once"]), &themed),
+            Err(UsageError("--tray goes with --db only".into()))
+        );
     }
 
     #[test]
