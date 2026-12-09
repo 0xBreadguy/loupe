@@ -75,9 +75,7 @@ fn setup(s: &mut State, h: &mut Host, wake: &Wake) {
     } else if let Some(path) = &h.theme {
         s.palette = integration::palette(path).unwrap_or_else(|_| terminal::Palette::fallback());
     }
-    if let Some(path) = &h.usage {
-        s.usage = integration::usage(path, s.now);
-    }
+    host::init_usage(s, h);
     if h.db.is_none() && !h.fixed {
         let epoch = h.epoch;
         match demo::snapshot(epoch, epoch) {
@@ -1114,15 +1112,19 @@ fn product_launch(
             (state, Host::demo(now))
         }
         Database::Path { path, origin } => {
+            let daily_usage_fallback = !theme::disabled();
             let mut initial_reader = None;
+            let mut initial_usage = None;
             let result = if std::env::var_os("LOUPE_SYNC_READ").is_some() {
                 source::snapshot(&path, now)
             } else {
-                match live::Reader::open(&path).and_then(|mut reader| {
+                match live::Reader::open(&path).and_then(|reader| {
+                    let mut reader = reader.with_daily_usage(daily_usage_fallback);
                     let update = reader.poll(now)?;
                     if update.served == live::Served::Full {
                         clock::release_memory();
                     }
+                    initial_usage = update.daily_usage;
                     initial_reader = Some(reader);
                     Ok(update.snapshot)
                 }) {
@@ -1144,6 +1146,8 @@ fn product_launch(
             state.demo = false;
             state.usage.clear();
             let mut host = Host::live(path, now);
+            host.daily_usage_fallback = daily_usage_fallback;
+            host.set_daily_usage(initial_usage);
             // Block external `t3code://` link activation when viewing an explicit `--db` in product mode;
             // keep `oracle/` parity when `LOUPE_NO_THEMES=1` is set by parity checks.
             host.allow_open = origin != Origin::Db || theme::disabled();

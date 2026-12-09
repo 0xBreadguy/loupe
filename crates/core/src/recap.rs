@@ -92,7 +92,7 @@ fn at(local: Local, seconds: i64) -> LocalTime {
 
 /// The first instant of the local day that holds `seconds`: its midnight, or where a clock
 /// change skips midnight, the instant the day begins at.
-fn midnight(local: Local, seconds: i64) -> i64 {
+pub(crate) fn midnight(local: Local, seconds: i64) -> i64 {
     let day = |t: &LocalTime| (t.year, t.month0, t.day);
     let since = |t: &LocalTime| i64::from(t.hour * 3600 + t.minute * 60 + t.second);
     let target = at(local, seconds);
