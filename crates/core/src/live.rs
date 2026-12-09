@@ -118,6 +118,10 @@ pub enum FallbackReason {
     DuplicateNodeId,
     MultipleRequests,
     ItemTimestampOrdinalTie,
+    /// SQLite now meets the item query's rows in another proved order, as when the
+    /// number of runs and threads it names moves it to another index. An agent whose
+    /// rows kept their place in the cap may still have them in another order.
+    ItemOrderChanged,
     EventTimestampTie,
     PlanTimestampTie,
     MultipleSpans,
@@ -1898,6 +1902,12 @@ mod cache {
         force_text_drift: bool,
         /// Status-only: agents are painted as `status_view` and no text is read.
         lean: bool,
+        /// The active threads' rowids in the order SQLite meets them when that is an
+        /// index scan; `None` is rowid order, a plain table scan's. The reference builds
+        /// its agents in this order.
+        thread_order: Option<Vec<i64>>,
+        /// The `thread_order` the shells were linked in.
+        shells_order: Option<Vec<i64>>,
     }
     #[derive(Debug)]
     pub(super) struct Pending {
@@ -2172,10 +2182,43 @@ mod cache {
     /// the thread-run index for `run_id IS NULL` (`thread_id`, then `rowid`). The
     /// LIMIT sorter keeps that encounter order for equal sort keys, including at
     /// the cut. A plain scan encounters `rowid` order. Anything else is unproved.
+    /// Newer T3 schemas have more turn-item indexes, and SQLite may walk branch 2
+    /// through one of them instead: see `RunlessWalk`.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(super) enum ItemOrder {
         Rowid,
-        RunOr { run_index: String, thread_index: String },
+        RunOr { run_index: String, thread_index: String, runless: RunlessWalk },
+    }
+    /// How branch 2 of the item query (`run_id IS NULL AND thread_id IN (…)`) meets its rows.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum RunlessWalk {
+        /// `(thread_id, run_id)`: by thread, then rowid.
+        Thread,
+        /// `(thread_id, type, status)`: by thread, type and status, then rowid.
+        ThreadType,
+        /// `(run_id, ordinal)` on `run_id IS NULL`: by ordinal, then rowid, every thread
+        /// together. Ties share their ordinal, so rowid alone orders them.
+        NullRun,
+    }
+    /// The index's key columns, if each is ascending with the BINARY collation.
+    fn ascending_keys(db: &Connection, index: &str) -> Option<Vec<String>> {
+        let mut stmt = db.prepare(&format!("PRAGMA index_xinfo(\"{index}\")")).ok()?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })
+            .ok()?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .ok()?;
+        rows.into_iter()
+            .filter(|row| row.3 == 1)
+            .map(|(name, desc, coll, _)| (desc == 0 && coll == "BINARY").then_some(name).flatten())
+            .collect()
     }
     pub(super) fn item_order(db: &Connection, runs: usize, threads: usize) -> Option<ItemOrder> {
         let table = "orchestration_v2_projection_turn_items";
@@ -2231,15 +2274,28 @@ mod cache {
                 == format!("SEARCH {table} USING INDEX {index} {constraint}")
         };
         let run_index = "orchestration_v2_projection_turn_items_run_ordinal_idx";
-        let thread_index = "orchestration_v2_projection_turn_items_thread_run_idx";
-        if !search(&rows[2].2, run_index, "(run_id=?)")
-            || !search(&rows[4].2, thread_index, "(thread_id=? AND run_id=?)")
-        {
+        if !search(&rows[2].2, run_index, "(run_id=?)") {
             return None;
         }
+        let thread_run = "orchestration_v2_projection_turn_items_thread_run_idx";
+        let thread_type = "orchestration_v2_projection_turn_items_thread_type_idx";
+        let (thread_index, runless) = if search(&rows[4].2, thread_run, "(thread_id=? AND run_id=?)") {
+            (thread_run, RunlessWalk::Thread)
+        } else if search(&rows[4].2, thread_type, "(thread_id=? AND type=?)")
+            && ascending_keys(db, thread_type)? == ["thread_id", "type", "status"]
+        {
+            (thread_type, RunlessWalk::ThreadType)
+        } else if search(&rows[4].2, run_index, "(run_id=?)")
+            && ascending_keys(db, run_index)? == ["run_id", "ordinal"]
+        {
+            (run_index, RunlessWalk::NullRun)
+        } else {
+            return None;
+        };
         Some(ItemOrder::RunOr {
             run_index: run_index.into(),
             thread_index: thread_index.into(),
+            runless,
         })
     }
     /// Span query has no `ORDER BY`. On this schema both the oracle `IN` search
@@ -2329,7 +2385,18 @@ mod cache {
         ordinal: Reverse<i64>,
         branch: u8,
         group: Arc<str>,
+        kind: Arc<str>,
+        status: Arc<str>,
         rowid: i64,
+    }
+    /// Where branch 2 meets a runless row before its rowid: its group (the thread_id
+    /// column, which is also the item's thread id), then type and status.
+    fn runless_place(walk: RunlessWalk, owner: &Arc<str>, item: &Item) -> (Arc<str>, Arc<str>, Arc<str>) {
+        match walk {
+            RunlessWalk::Thread => (Arc::clone(owner), blank(), blank()),
+            RunlessWalk::ThreadType => (Arc::clone(owner), Arc::clone(&item.kind), Arc::clone(&item.status)),
+            RunlessWalk::NullRun => (blank(), blank(), blank()),
+        }
     }
     fn item_key(mode: Option<&ItemOrder>, row: &Row) -> ItemKey {
         let Data::Item(v) = &row.data else {
@@ -2338,26 +2405,28 @@ mod cache {
                 ordinal: Reverse(0),
                 branch: 0,
                 group: blank(),
+                kind: blank(),
+                status: blank(),
                 rowid: row.id,
             };
         };
-        let (branch, group) = match mode {
-            Some(ItemOrder::RunOr { .. }) => {
+        let (branch, (group, kind, status)) = match mode {
+            Some(ItemOrder::RunOr { runless, .. }) => {
                 match v.run_id.as_ref().filter(|id| !id.is_empty()) {
-                    // Branch 1 of the OR walks selected runs by run id. Branch 2
-                    // walks runless rows by the thread_id column, which is also
-                    // the item's thread id.
-                    Some(run) => (0, Arc::clone(run)),
-                    None => (1, Arc::clone(&row.owner)),
+                    // Branch 1 of the OR walks selected runs by run id.
+                    Some(run) => (0, (Arc::clone(run), blank(), blank())),
+                    None => (1, runless_place(*runless, &row.owner, v)),
                 }
             }
-            _ => (0, blank()),
+            _ => (0, (blank(), blank(), blank())),
         };
         ItemKey {
             updated: Reverse(v.updated_at.clone()),
             ordinal: Reverse(v.ordinal),
             branch,
             group,
+            kind,
+            status,
             rowid: row.id,
         }
     }
@@ -3185,6 +3254,9 @@ mod cache {
         pub(super) fn run_ref_count(&self) -> usize {
             self.idx.run_refs.len()
         }
+        pub(super) fn set_thread_order(&mut self, order: Option<Vec<i64>>) {
+            self.thread_order = order;
+        }
         pub(super) fn runless_count(&self) -> usize {
             self.idx.active.difference(&self.idx.latest_keys).count()
         }
@@ -3206,6 +3278,10 @@ mod cache {
             // A failed run read left rows the selection needs out of the cache.
             if !self.idx.ready {
                 return Err(FallbackReason::CacheUnavailable);
+            }
+            // This assembler meets the threads in rowid order only.
+            if self.thread_order.is_some() {
+                return Err(FallbackReason::ThreadScanPlan);
             }
             let selection = source::timing::phase("cache_selection");
             let rows = |n: usize| self.tables[n].rows.values().collect::<Vec<_>>();
@@ -3421,7 +3497,7 @@ mod cache {
             .then_some(item_order)
             .flatten();
             match &item_order {
-                Some(ItemOrder::RunOr { .. }) => items.sort_by(|(a, ra), (b, rb)| {
+                Some(ItemOrder::RunOr { runless, .. }) => items.sort_by(|(a, ra), (b, rb)| {
                     b.updated_at
                         .cmp(&a.updated_at)
                         .then(b.ordinal.cmp(&a.ordinal))
@@ -3432,9 +3508,9 @@ mod cache {
                                     .as_ref()
                                     .is_some_and(|id| run_ids.contains(id.as_ref()))
                                 {
-                                    (0u8, item.run_id.clone().unwrap_or_else(blank))
+                                    (0u8, (item.run_id.clone().unwrap_or_else(blank), blank(), blank()))
                                 } else {
-                                    (1u8, Arc::clone(&row.owner))
+                                    (1u8, runless_place(*runless, &row.owner, item))
                                 }
                             };
                             let (branch_a, group_a) = place(a, ra);
@@ -4198,10 +4274,12 @@ mod cache {
                 self.idx.plans.insert(key, id);
             }
         }
-        fn align_items(&mut self, mode: Option<ItemOrder>) {
+        /// True when the mode replaced a different known one.
+        fn align_items(&mut self, mode: Option<ItemOrder>) -> bool {
             if self.idx.item_mode_known && self.idx.item_mode == mode {
-                return;
+                return false;
             }
+            let moved = self.idx.item_mode_known;
             let ids: Vec<i64> = self.idx.item_ids.iter().copied().collect();
             self.idx.items.clear();
             self.idx.item_ids.clear();
@@ -4219,6 +4297,7 @@ mod cache {
                 self.idx.items.insert(key);
             }
             self.idx.item_prefix = self.idx.items.iter().take(3000).cloned().collect();
+            moved
         }
         /// Active subagent rows in the oracle's encounter order.
         fn ordered_subs(&self, sub_order: Option<&EncounterOrder>) -> Result<Vec<&Row>, FallbackReason> {
@@ -4546,7 +4625,22 @@ mod cache {
             let mut built: Vec<Option<crate::model::Agent>> = Vec::new();
             let mut delegated = Vec::new();
             let mut thread_ids: HashSet<&str> = HashSet::new();
-            for row in self.tables[0].rows.values() {
+            let thread_rows: Vec<&Row> = match &self.thread_order {
+                None => self.tables[0].rows.values().collect(),
+                Some(order) => {
+                    let rows: Vec<&Row> =
+                        order.iter().filter_map(|id| self.tables[0].rows.get(id)).collect();
+                    // The order and the cache must name the same active threads.
+                    let all_active = rows
+                        .iter()
+                        .all(|r| matches!(&r.data, Data::Thread(t) if thread_active(t)));
+                    if rows.len() != order.len() || !all_active || rows.len() != self.active_count() {
+                        return Err(FallbackReason::ThreadScanPlan);
+                    }
+                    rows
+                }
+            };
+            for row in thread_rows {
                 let Data::Thread(thread) = &row.data else { continue };
                 if !thread_active(thread) {
                     continue;
@@ -5036,7 +5130,9 @@ mod cache {
             let selection = source::timing::phase("cache_selection");
             self.align_events(event_order.clone());
             self.align_plans(plan_order.clone());
-            self.align_items(item_order.clone());
+            if self.align_items(item_order.clone()) {
+                return Err(FallbackReason::ItemOrderChanged);
+            }
             if item_order.is_none() && self.idx.item_ties() {
                 return Err(FallbackReason::ItemTimestampOrdinalTie);
             }
@@ -5068,6 +5164,7 @@ mod cache {
                 let relinking = source::timing::phase("relink");
                 let (shells, _) = self.relink(path, sub_order.as_ref(), &BTreeSet::new(), true)?;
                 self.shells = shells;
+                self.shells_order = self.thread_order.clone();
                 self.routes = Some(Arc::new(self.build_routes(sub_order.as_ref())?));
                 drop(relinking);
                 self.idx.targets.clear();
@@ -5081,8 +5178,10 @@ mod cache {
                 let old_routes = Arc::clone(self.routes.as_ref().unwrap());
                 // A link change, or a node on a subagent's parent chain, can move
                 // agents, parents, kinds, aliases or remote placeholders.
+                // A thread that moved in SQLite's scan order moves its agent too.
                 let mut structural = changes.links
                     || projects_changed
+                    || self.thread_order != self.shells_order
                     || changes.nodes.iter().any(|id| old_routes.sub_chain.contains(id));
                 // Shells whose own inputs changed: the thread row, its runs, or
                 // the provider row or turns of the provider the shell reads.
@@ -5133,6 +5232,7 @@ mod cache {
                     let (shells, changed) = self.relink(path, sub_order.as_ref(), &fresh, projects_changed)?;
                     dirty.extend(changed);
                     self.shells = shells;
+                    self.shells_order = self.thread_order.clone();
                     let routes = Arc::new(self.build_routes(sub_order.as_ref())?);
                     if routes.native != old_routes.native
                         || routes.aliases != old_routes.aliases
@@ -6341,6 +6441,49 @@ pub fn heap_stats() -> Option<serde_json::Value> {
     }))
 }
 
+/// How SQLite meets the active threads in the reference's thread read. The reference
+/// builds its agents in that order, so the cache must link them in it too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ThreadScan {
+    /// A plain table scan, in rowid order: the order the cache keeps its rows in.
+    Rowid,
+    /// A scan of this index, as when T3 indexes the active threads with a partial index
+    /// on the same filter. `THREAD_ORDER_SQL` reads that order as rowids, from the index alone.
+    Index(String),
+}
+
+const THREAD_ORDER_SQL: &str = "SELECT rowid FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL";
+
+/// The thread scan the cache can follow, or `None` for any other plan.
+fn thread_scan_of(db: &Connection) -> Option<ThreadScan> {
+    let table = "orchestration_v2_projection_threads";
+    let plan = |sql: &str| {
+        db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| r.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .ok()
+    };
+    let reference = plan(&format!(
+        "SELECT {} AS payload FROM {table} WHERE deleted_at IS NULL AND archived_at IS NULL",
+        source::projection("threads")
+    ))?;
+    let [step] = reference.as_slice() else { return None };
+    if *step == format!("SCAN {table}") {
+        return Some(ThreadScan::Rowid);
+    }
+    let index = step
+        .strip_prefix(&format!("SCAN {table} USING INDEX "))
+        .filter(|index| !index.is_empty() && !index.contains(' '))?;
+    // The order read must walk the same index, so that it meets the rows as the reference
+    // does. It is covering only when the index holds the filter's columns.
+    let order = plan(THREAD_ORDER_SQL)?;
+    let [order] = order.as_slice() else { return None };
+    let walks = |kind: &str| *order == format!("SCAN {table} USING {kind} {index}");
+    (walks("INDEX") || walks("COVERING INDEX")).then(|| ThreadScan::Index(index.to_string()))
+}
+
 pub struct Reader {
     path: PathBuf,
     db: Connection,
@@ -6363,7 +6506,7 @@ pub struct Reader {
     plan_plans: BTreeMap<(i64, usize), Option<cache::PlanOrder>>,
     item_plans: BTreeMap<(i64, usize, usize), Option<cache::ItemOrder>>,
     span_plans: BTreeMap<(i64, usize), Option<cache::EncounterOrder>>,
-    thread_scan_plan: Option<(i64, bool)>,
+    thread_scan_plan: Option<(i64, Option<ThreadScan>)>,
     item_inline_plan: Option<(i64, bool)>,
     daily_usage: Option<source::daily_usage::Tracker>,
     /// Publish `status_view` of every agent and read no item text.
@@ -6661,28 +6804,39 @@ impl Reader {
             let thread_scan = if skip {
                 false
             } else {
-                match self.thread_scan_plan {
-                    Some((schema, ok))
-                        if schema == pinned_schema
+                let scan = match &self.thread_scan_plan {
+                    Some((schema, scan))
+                        if *schema == pinned_schema
                             && self.cache.as_ref().is_some_and(|c| c.index_ready()) =>
                     {
-                        ok
+                        scan.clone()
                     }
                     _ => {
-                        let ok = self
-                            .db
-                            .prepare(&format!(
-                                "EXPLAIN QUERY PLAN SELECT {} AS payload FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL",
-                                source::projection("threads")
-                            ))
-                            .and_then(|mut stmt| {
-                                stmt.query_map([], |r| r.get::<_, String>(3))?
-                                    .collect::<rusqlite::Result<Vec<_>>>()
-                            })
-                            .is_ok_and(|p| p == ["SCAN orchestration_v2_projection_threads"]);
-                        self.thread_scan_plan = Some((pinned_schema, ok));
-                        ok
+                        let scan = thread_scan_of(&self.db);
+                        self.thread_scan_plan = Some((pinned_schema, scan.clone()));
+                        scan
                     }
+                };
+                let order = match scan {
+                    None => None,
+                    Some(ThreadScan::Rowid) => Some(None),
+                    Some(ThreadScan::Index(_)) => self
+                        .db
+                        .prepare_cached(THREAD_ORDER_SQL)
+                        .and_then(|mut stmt| {
+                            stmt.query_map([], |r| r.get::<_, i64>(0))?
+                                .collect::<rusqlite::Result<Vec<_>>>()
+                        })
+                        .ok()
+                        .map(Some),
+                };
+                match (order, self.cache.as_mut()) {
+                    (Some(order), Some(cache)) => {
+                        cache.set_thread_order(order);
+                        true
+                    }
+                    (Some(_), None) => true,
+                    (None, _) => false,
                 }
             };
             drop(plan_check);
@@ -7470,6 +7624,7 @@ mod privacy_tests {
             Some(cache::ItemOrder::RunOr {
                 run_index: "orchestration_v2_projection_turn_items_run_ordinal_idx".into(),
                 thread_index: "orchestration_v2_projection_turn_items_thread_run_idx".into(),
+                runless: cache::RunlessWalk::Thread,
             })
         );
         assert_eq!(cache::item_order(&db.db, 0, 0), cache::item_order(&db.db, 2, 1));
