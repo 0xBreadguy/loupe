@@ -1,14 +1,14 @@
 # Contributing to Loupe
 
-Loupe is a terminal dashboard for T3 Code agents, with a bar widget for Omarchy. The dashboard is a Rust program. It began as a TypeScript app, which is kept in `oracle/` as the reference: the Rust program must put the same thing on the screen and answer the same commands as that app, and the checks in `checks/` compare the two.
+Loupe is a local, glanceable dashboard and ambient monitor for T3 Code agents, built around one headless Rust core (`loupe-core`) with thin front ends for the terminal, Omarchy bar widget, macOS menu bar, and Windows tray. [Product vision](docs/vision.md) defines what Loupe is, what it won't do, and the invariants every change should preserve.
 
-That is the rule that shapes most contributions. A change that makes the Rust program behave differently from `oracle/` is either a bug or a decision. If it is a decision, say so in the pull request and change the reference or the check with it.
+Loupe began as a TypeScript app, which is kept in `oracle/` as an independent regression reference for the core surface it covers, and the checks in `checks/` compare the two. Post-1.0 features that live only in Rust are specified by their docs and Rust tests. Never edit `oracle/` just to make a check pass, and never emulate SQLite's query planner to preserve an unspecified row order—see [The role of `oracle/` after 1.0](docs/vision.md#the-role-of-oracle-after-10).
 
 ## Before you start
 
 - **A bug:** open an issue with what you ran, what you expected and what you got, and the release you installed (`loupe --version`) or the commit you built. Reproduce it with `--demo` if you can. Never attach T3 Code's database or paste real thread titles; describe them instead.
 - **A small fix** (a typo, a crash, a wrong number): send the pull request.
-- **A feature, a new read from T3's database, or a new dependency:** open an issue first and say what it's for. A new read has to fit the privacy rules below, and some ideas don't.
+- **A feature, a visible behavior change, a new read from T3's database, or a new dependency:** read [Product vision](docs/vision.md) first, then open an issue explaining what becomes clearer for someone watching their agents and why it fits Loupe's invariants. A new read has to fit the privacy rules below, and some ideas don't.
 
 ## Working with an agent
 
@@ -143,7 +143,7 @@ The widget lives at the repository root (`manifest.json`, `Service.qml`, `BarWid
 
 ## Documentation
 
-`README.md` stays short: what it is, where it runs, the quickest install, and a feature list. Instructions and detail go in `docs/`: `install.md`, `usage.md`, `features.md`, `how-it-works.md`, and `agents.md` for programs that read Loupe's output. A change to a command's output, its fields or its exit codes goes in `agents.md` too. When a release changes the version, the `v=` lines are in `README.md`, `docs/install.md` and `AGENTS.md`.
+`README.md` stays short: what it is, where it runs, the quickest install, and a feature list. Instructions and detail go in `docs/`: `vision.md`, `install.md`, `usage.md`, `features.md`, `how-it-works.md`, and `agents.md` for programs that read Loupe's output. A change to a command's output, its fields or its exit codes goes in `agents.md` too. When a release changes the version, the `v=` lines are in `README.md`, `docs/install.md` and `AGENTS.md`.
 
 ## Rules
 
@@ -194,7 +194,7 @@ Document the purpose of any new source field in the pull request. Check the exec
 - Keep a pull request to one change.
 - Run `checks/scripts/ci.sh` on the final commit and say that it passed, or which step didn't and why.
 - Say what you checked beyond it, and what you couldn't check.
-- State any deliberate difference from `oracle/`, and the check that now covers it.
+- State any visible behavior change or deliberate `oracle/` change, why it fits [docs/vision.md](docs/vision.md), and the check that now covers it.
 - List each new field read from T3's database, and what it's for.
 - For a performance claim, give the median and range of at least five alternating trials on built binaries, and say what wasn't measured.
 
@@ -206,7 +206,7 @@ A reviewer, a person or an agent, works through these in order and stops at the 
 
 1. **Privacy.** The change opens no real T3 database in a test, check or benchmark, and adds no read of the data the reader must never return: authentication tables, prompts, message text, tool output, subagent results or reasoning text. Evidence: the diff, and the fields the pull request lists.
 2. **Read-only.** The reader still opens T3's database with `query_only`, and nothing writes to it or to the person's files outside what the installer documents. Evidence: the diff.
-3. **Matches the reference.** `ci.sh` passed on the final commit, or the pull request names the step that didn't and why that's right. A difference from `oracle/` is stated and covered by a check. Evidence: the CI run on that commit, or the pasted output.
+3. **Product fit and intentional behavior.** The change fits [docs/vision.md](docs/vision.md) (including non-goals, ambient responsiveness, and keeping visible ordering deliberate rather than emulating SQLite's planner). `ci.sh` passed on the final commit, or the pull request names the step that didn't and why that's right. Any visible behavior change or `oracle/` update is stated, justified, and covered by a check. Evidence: the diff, the description, and the CI run on that commit (or pasted output).
 4. **Safe to run.** The change opens no window on a real desktop, runs no installer against a real account, and stops no process it didn't start. Evidence: the diff of any script or test.
 5. **Rules from source.** A terminal rule cites the OpenTUI file it comes from. Evidence: a comment with the path.
 6. **Generated files regenerated.** No hand edits to the files under [Rules](#rules). Evidence: the generator's output matches the committed file.

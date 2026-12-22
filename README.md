@@ -172,6 +172,7 @@ makes no network connections.
 
 ## Docs
 
+- [Product vision](docs/vision.md)
 - [Install, update and remove](docs/install.md)
 - [Keys, marks and options](docs/usage.md)
 - [Themes, and making your own](docs/themes.md)

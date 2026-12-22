@@ -1,8 +1,8 @@
-<!-- The checklist reviewers work through is in CONTRIBUTING.md, under "How a pull request is evaluated". -->
+<!-- Read docs/vision.md before proposing a feature or behavior change. Reviewers work through CONTRIBUTING.md, under "How a pull request is evaluated". -->
 
 ## What this changes
 
-<!-- One change. What it does and why, in a few sentences. -->
+<!-- One change. What gets better for someone using Loupe, and why it fits docs/vision.md. -->
 
 ## Checks
 
@@ -16,7 +16,7 @@
 
 <!-- Delete the lines that don't apply. -->
 
-- Deliberate difference from `oracle/`, and the check that covers it:
+- Visible behavior change, `docs/vision.md` trade-off, or `oracle/` update, why, and the check that covers it:
 - New fields read from T3's database, and what each is for:
 - Measurements (median and range of at least five alternating trials, on built binaries):
 - Written with an agent (which model):
