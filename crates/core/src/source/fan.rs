@@ -51,8 +51,8 @@ use super::{
         FetchedTurnItem, HistoryRow, NodeMap, ProjectRow, RequestRow, SpanRow, read_nodes_typed,
         read_projects_typed, read_requests_typed, read_spans_typed,
     },
-    iso, marks, open_reader, payloads, read_ask_cards, read_latest_runs, read_turns_and_history,
-    request_fields, run_scope, str_at, strings, timing,
+    iso, marks, open_reader, payloads, payloads_in_row_order, read_ask_cards, read_latest_runs,
+    read_turns_and_history, request_fields, run_scope, str_at, strings, timing,
     turn_items::{
         self, FETCH_CHUNK, Fetched, Range, Ranked, ScanKeys, Scanned, build, fetch_chunk,
         leaf_scan_safe, rank, scan, scan_ranges, tid_index,
@@ -336,7 +336,7 @@ fn run(task: Task, scope: &Scope, db: &Connection, path: &Path) -> Option<Out> {
         }
         Task::Subs => {
             let t = threads()?;
-            Out::Subs(payloads(db, "subagents", &t.where_ids, &t.params).ok()?)
+            Out::Subs(payloads_in_row_order(db, "subagents", &t.where_ids, &t.params).ok()?)
         }
         Task::Providers => {
             let t = threads()?;
@@ -845,7 +845,7 @@ pub(super) fn read(
             before_first();
         }
         check_tables(&db, path).ok()?;
-        let rows = payloads(
+        let rows = payloads_in_row_order(
             &db,
             "threads",
             "WHERE deleted_at IS NULL AND archived_at IS NULL",
@@ -1334,8 +1334,7 @@ mod tests {
     #[test]
     fn ranges_and_chunks_read_what_one_reads() {
         // (rows, distinct milliseconds, distinct ordinals, recent sixteenths): no ties; sparse
-        // ties; dense ties with equal full keys (the item list goes to the reference query);
-        // more than 8,000 events in a few milliseconds (the event list does too).
+        // ties; dense ties with equal full keys; more than 8,000 events in a few milliseconds.
         let cases = [
             (6000, 0, 50, 4),
             (7000, 3_000_000, 50, 2),

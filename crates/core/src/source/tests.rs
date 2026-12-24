@@ -385,8 +385,8 @@ fn in_cut_malformed_json_fails_with_schema_error() {
     let err = snapshot(&file, now).expect_err("in-cut malformed payload_json must fail");
     assert_eq!(err.kind, "schema");
 
-    // Also verify when a tie at the 3,000th cut forces the two-phase tie fallback:
-    // the in-cut malformed row must still fail cleanly with a schema error.
+    // Also with a tie at the 3,000th cut: the in-cut malformed row must still fail
+    // cleanly with a schema error.
     let db = Connection::open(&file).unwrap();
     let cut_ts = iso(now - 5. * 3_600_000. + 60.);
     db.execute(
@@ -614,6 +614,92 @@ fn estimated_asks_non_positive_rowid_and_non_string_multi_phase_match_oracle() {
         0
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Row id order is the reader's own work (`in_row_order`). Asked of SQLite, it would cost a
+/// walk over every archived thread, and a temporary file once the rows are a few megabytes.
+#[test]
+fn row_order_asks_sqlite_for_no_sort_and_no_archived_threads() {
+    use rusqlite::{StatementStatus, ffi};
+    let db = Connection::open_in_memory().unwrap();
+    schema(&db);
+    db.execute_batch(&format!(
+        "ALTER TABLE {PREFIX}threads ADD COLUMN updated_at TEXT;
+         CREATE INDEX active ON {PREFIX}threads(updated_at,thread_id) WHERE deleted_at IS NULL AND archived_at IS NULL;
+         CREATE INDEX subs ON {PREFIX}subagents(thread_id);
+         CREATE INDEX requests ON {PREFIX}runtime_requests(thread_id,status);
+         CREATE INDEX runs ON {PREFIX}runs(thread_id,ordinal);"
+    ))
+    .unwrap();
+    // Two active threads, created z then a, among fifty archived ones. The index on the
+    // active threads meets a first, as do the others.
+    for i in 0..50 {
+        db.execute(
+            &format!("INSERT INTO {PREFIX}threads VALUES('old-{i}','{{}}',NULL,'x','{i}')"),
+            [],
+        )
+        .unwrap();
+    }
+    for (id, updated) in [("z", "2"), ("a", "1")] {
+        db.execute_batch(&format!(
+            "INSERT INTO {PREFIX}threads VALUES('{id}','{{\"id\":\"{id}\"}}',NULL,NULL,'{updated}');
+             INSERT INTO {PREFIX}subagents VALUES('{id}','{{\"id\":\"sub-{id}\"}}');
+             INSERT INTO {PREFIX}runtime_requests VALUES('{id}',NULL,'approval','pending',NULL);
+             INSERT INTO {PREFIX}runs VALUES('{id}',1,'{{}}',NULL,NULL);"
+        ))
+        .unwrap();
+    }
+    let active = "WHERE deleted_at IS NULL AND archived_at IS NULL";
+    let both = "WHERE thread_id IN (?,?)";
+    let mut params = strings(vec!["a".to_string(), "z".to_string()]);
+    let ids = |rows: Vec<Json>| {
+        rows.iter()
+            .map(|r| str_at(r, "id").to_string())
+            .collect::<Vec<_>>()
+    };
+    let fields = request_fields(&db).unwrap();
+    db.flush_prepared_statement_cache();
+    assert_eq!(
+        ids(payloads_in_row_order(&db, "threads", active, &[]).unwrap()),
+        ["z", "a"]
+    );
+    assert_eq!(
+        ids(payloads_in_row_order(&db, "subagents", both, &params).unwrap()),
+        ["sub-z", "sub-a"]
+    );
+    let requests = fast_reads::read_requests_typed(&db, both, &fields, &params).unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r.thread_id.as_str())
+            .collect::<Vec<_>>(),
+        ["z", "a"]
+    );
+    params.push(SqlValue::Text(String::new()));
+    let spans = fast_reads::read_spans_typed(&db, both, &params).unwrap();
+    assert_eq!(
+        spans
+            .iter()
+            .map(|r| r.thread_id.as_str())
+            .collect::<Vec<_>>(),
+        ["z", "a"]
+    );
+    // The statements those four reads ran are still in the connection's cache.
+    let mut seen = 0;
+    // SAFETY: the connection outlives the loop, and nothing finalizes a statement during it.
+    unsafe {
+        let mut stmt = ffi::sqlite3_next_stmt(db.handle(), std::ptr::null_mut());
+        while !stmt.is_null() {
+            let sql = std::ffi::CStr::from_ptr(ffi::sqlite3_sql(stmt)).to_string_lossy();
+            let count = |what: StatementStatus| ffi::sqlite3_stmt_status(stmt, what as i32, 0);
+            assert_eq!(count(StatementStatus::Run), 1, "{sql}");
+            assert_eq!(count(StatementStatus::Sort), 0, "{sql}");
+            assert!(count(StatementStatus::FullscanStep) <= 2, "{sql}");
+            seen += 1;
+            stmt = ffi::sqlite3_next_stmt(db.handle(), stmt);
+        }
+    }
+    assert_eq!(seen, 4);
 }
 
 #[test]

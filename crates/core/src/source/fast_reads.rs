@@ -882,22 +882,23 @@ pub(super) fn read_requests_typed(
     params: &[SqlValue],
 ) -> rusqlite::Result<Vec<RequestRow>> {
     let sql = format!(
-        "SELECT thread_id,{req_fields} FROM {PREFIX}runtime_requests {where_ids} AND {}",
+        "SELECT thread_id,{req_fields},rowid FROM {PREFIX}runtime_requests {where_ids} AND {}",
         super::REQUEST_FILTER
     );
     let mut out = Vec::new();
     each_row_cached(db, &sql, params, |row| {
-        // Columns: 0=thread_id, 1=node_id, 2=kind, 3=status, 4=created_at, 5=resolved_at, 6=async_input
-        out.push(RequestRow {
+        // Columns: 0=thread_id, 1=node_id, 2=kind, 3=status, 4=created_at, 5=resolved_at, 6=async_input, 7=rowid
+        let request = RequestRow {
             thread_id: sql_opt_text(row.get_ref(0)?).unwrap_or_default(),
             node_id: sql_opt_text(row.get_ref(1)?),
             kind: sql_opt_text(row.get_ref(2)?).unwrap_or_default(),
             created_at: sql_opt_text(row.get_ref(4)?).filter(|s| !s.is_empty()),
             async_input: matches!(row.get_ref(6)?, ValueRef::Integer(1)),
-        });
+        };
+        out.push((row.get(7)?, request));
         Ok(())
     })?;
-    Ok(out)
+    Ok(super::in_row_order(out))
 }
 
 pub(super) fn read_spans_typed(
@@ -906,26 +907,27 @@ pub(super) fn read_spans_typed(
     since_params: &[SqlValue],
 ) -> rusqlite::Result<Vec<SpanRow>> {
     let sql = format!(
-        "SELECT thread_id,requested_at,completed_at,json_extract(payload_json,'$.startedAt') AS started_at FROM {PREFIX}runs {where_ids} AND (completed_at IS NULL OR completed_at>=?)"
+        "SELECT thread_id,requested_at,completed_at,json_extract(payload_json,'$.startedAt') AS started_at,rowid FROM {PREFIX}runs {where_ids} AND (completed_at IS NULL OR completed_at>=?)"
     );
     let mut out = Vec::new();
     each_row_cached(db, &sql, since_params, |row| {
-        out.push(SpanRow {
+        let span = SpanRow {
             thread_id: sql_opt_text(row.get_ref(0)?).unwrap_or_default(),
             requested_at: sql_opt_text(row.get_ref(1)?),
             completed_at: sql_opt_text(row.get_ref(2)?),
             started_at: sql_opt_text(row.get_ref(3)?),
-        });
+        };
+        out.push((row.get(4)?, span));
         Ok(())
     })?;
-    Ok(out)
+    Ok(super::in_row_order(out))
 }
 
 /// The oracle's todo-list query (`oracle`), with its candidates found first.
 ///
 /// The candidates (todo lists of those runs) are found from T3's conversation
 /// index alone, then the oracle's own query runs with `+rowid IN (candidates)`
-/// added when SQLite plans it identically to `oracle`, preserving tie order.
+/// added. Its `ORDER BY` ends in the row id, so the order is the oracle's.
 pub(super) fn todo_lists(
     db: &Connection,
     oracle: &str,
@@ -967,9 +969,6 @@ pub(super) fn todo_lists(
     );
     let mut narrowed_args = args.to_vec();
     narrowed_args.extend(ids);
-    if plan(db, oracle, args)? != plan(db, &narrowed, &narrowed_args)? {
-        return Ok(None);
-    }
     let mut out = Vec::new();
     each_row(
         db,

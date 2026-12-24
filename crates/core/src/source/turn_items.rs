@@ -9,7 +9,7 @@
 //!
 //! Deliberate difference from `oracle/` (Decision 1): displaced rows outside
 //! the 3,000-item / 8,000-event cut never have their `payload_json` parsed,
-//! both on the primary leaf-scan path and on the two-phase key-only tie
+//! both on the primary leaf-scan path and on the two-phase key-only
 //! fallback. In-cut rows still validate `payload_json` identically to `oracle/`.
 use super::{
     ITEM_EXIT_CODE, PREFIX, SourceError, TOOLISH,
@@ -21,7 +21,7 @@ use super::{
     },
     item_fields, marks, optional, plan, str_at, strings, timing,
 };
-use crate::model::{self, Item};
+use crate::model::Item;
 use rusqlite::{
     Connection,
     types::{Value as SqlValue, ValueRef},
@@ -132,10 +132,6 @@ fn is_toolish_bytes(kind: &[u8]) -> bool {
 pub(super) struct ItemRankEntry {
     updated_at: CompactStamp,
     ordinal: Option<i64>,
-    /// Index into `run_ids` for non-null `run_id`, or `u32::MAX` for `run_id IS NULL`.
-    /// Because `attach_item` matches `item.run_id == agent.run.id`, two items with
-    /// distinct non-null `run_id`s can never land in the same agent's `items` slice.
-    owner_key: u32,
     rowid: i64,
 }
 
@@ -145,88 +141,20 @@ pub(super) struct EventRankEntry {
     rowid: i64,
 }
 
-fn events_ties_safe(events: &[FetchedTurnItem]) -> bool {
-    let mut i = 0;
-    while i < events.len() {
-        let mut j = i + 1;
-        while j < events.len() && events[j].updated_at == events[i].updated_at {
-            j += 1;
-        }
-        if j - i > 1 {
-            // Assembly stably sorts events by their displayed time and keeps
-            // recent failures in query order. A tie matters only when it can
-            // reorder distinguishable entries in either list.
-            let mut failed = false;
-            let mut by_time = HashMap::new();
-            for event in &events[i..j] {
-                let is_failed = event.status.as_deref() == Some("failed");
-                let time = model::ms(if is_failed {
-                    event.updated_at.as_deref()
-                } else {
-                    event.started_at.as_deref()
-                })
-                .or_else(|| model::ms(event.updated_at.as_deref()));
-                let Some(time) = time else { continue };
-                if is_failed && std::mem::replace(&mut failed, true) {
-                    return false;
-                }
-                let category =
-                    model::category(event.kind.as_deref().unwrap_or(""), event.tool.as_deref());
-                let signature = (is_failed, category);
-                if by_time
-                    .insert(time.to_bits(), signature)
-                    .is_some_and(|old| old != signature)
-                {
-                    return false;
-                }
-            }
-        }
-        i = j;
-    }
-    true
-}
-
-fn normalize_plan(steps: Vec<(Option<usize>, String)>) -> Vec<(Option<usize>, String)> {
-    steps
-        .into_iter()
-        .map(|(p, detail)| (p, detail.replace("USING COVERING INDEX ", "USING INDEX ")))
-        .collect()
-}
-
-/// Two-phase tie fallback for bounded `turn_items` queries: runs the exact same
-/// `WHERE ... ORDER BY ... LIMIT N` without extracting JSON, then fetches `item_fields()`
-/// only for the winning rowids in monotonic rowid order and re-orders them to
-/// SQLite's exact output order.
-///
-/// Matching plans keep the visit order. Try a key-only sort first, then a
-/// projection that references the same columns as the reference query so
-/// covering indexes remain eligible in the same way.
+/// A bounded `turn_items` query in two steps, for a table the leaf scan cannot read: the same
+/// `WHERE ... ORDER BY ... LIMIT N` without extracting JSON, then `item_fields()` for the
+/// winning rowids only, put back in that order.
 fn fetch_by_rowid_two_phase(
     db: &Connection,
     path: &Path,
     tail: &str,
-    oracle_sql: &str,
     args: &[SqlValue],
 ) -> Result<Option<Vec<FetchedTurnItem>>, SourceError> {
     let table = format!("{PREFIX}turn_items");
     if !rowid_unshadowed(db, &table).unwrap_or(false) {
         return Ok(None);
     }
-    let oracle_plan = match plan(db, oracle_sql, args) {
-        Ok(p) => normalize_plan(p),
-        Err(_) => return Ok(None),
-    };
-    let projections = [
-        "rowid",
-        "rowid,thread_id,run_id,node_id,provider_thread_id,type,status,updated_at,typeof(payload_json)",
-    ];
-    let key_sql = projections
-        .iter()
-        .map(|fields| format!("SELECT {fields} {tail}"))
-        .find(|sql| plan(db, sql, args).is_ok_and(|p| normalize_plan(p) == oracle_plan));
-    let Some(key_sql) = key_sql else {
-        return Ok(None);
-    };
+    let key_sql = format!("SELECT rowid {tail}");
 
     let mut ordered_rids: Vec<i64> = Vec::new();
     let mut usable = true;
@@ -285,11 +213,11 @@ fn fetch_by_rowid_two_phase(
 type Fnv = std::hash::BuildHasherDefault<FnvHasher>;
 
 /// What a scan sorts rows by: the active threads, the selected runs, the threads with no
-/// run, and the start of the event window. Thread and run positions are those in `ids` and
-/// `run_ids`, so every connection that scans a part of the table numbers them alike.
+/// run, and the start of the event window. Thread positions are those in `ids`, so every
+/// connection that scans a part of the table numbers them alike.
 pub(super) struct ScanKeys<'a> {
     active: HashMap<&'a [u8], u32, Fnv>,
-    runs: HashMap<&'a [u8], u32, Fnv>,
+    runs: HashSet<&'a [u8], Fnv>,
     runless: HashSet<&'a [u8], Fnv>,
     since: &'a [u8],
 }
@@ -306,10 +234,10 @@ impl<'a> ScanKeys<'a> {
         for (idx, tid) in ids.iter().enumerate() {
             active.insert(tid.as_bytes(), idx as u32);
         }
-        let mut runs: HashMap<&[u8], u32, Fnv> =
-            HashMap::with_capacity_and_hasher(run_ids.len(), Default::default());
-        for (idx, r) in run_ids.iter().enumerate() {
-            runs.insert(r.as_bytes(), idx as u32);
+        let mut runs: HashSet<&[u8], Fnv> =
+            HashSet::with_capacity_and_hasher(run_ids.len(), Default::default());
+        for r in run_ids {
+            runs.insert(r.as_bytes());
         }
         let mut runless_set: HashSet<&[u8], Fnv> =
             HashSet::with_capacity_and_hasher(runless.len(), Default::default());
@@ -418,7 +346,7 @@ fn scan_sql(range: Range) -> (String, Vec<SqlValue>) {
 pub(super) struct Scanned {
     items: Vec<ItemRankEntry>,
     events: Vec<EventRankEntry>,
-    plans: Vec<(CompactStamp, Box<[u8]>, i64)>,
+    plans: Vec<(CompactStamp, i64)>,
     asst: HashMap<Box<[u8]>, AsstSlot, Fnv>,
     /// A value the scan does not know how to order: the lists below are not used at all.
     usable: bool,
@@ -506,7 +434,7 @@ pub(super) fn scan(
         if typ == b"todo_list" {
             match row.get_ref(2)? {
                 ValueRef::Text(r) => {
-                    if keys.runs.contains_key(r) {
+                    if keys.runs.contains(r) {
                         let ua = match row.get_ref(5)? {
                             ValueRef::Text(b) => CompactStamp::from_bytes(b),
                             ValueRef::Null => CompactStamp::Null,
@@ -515,7 +443,7 @@ pub(super) fn scan(
                                 return Ok(());
                             }
                         };
-                        out.plans.push((ua, r.to_vec().into_boxed_slice(), rid));
+                        out.plans.push((ua, rid));
                     }
                 }
                 ValueRef::Null => {}
@@ -636,28 +564,28 @@ pub(super) fn scan(
             }
 
             if out.items_ok {
-                let owner_key = match row.get_ref(2)? {
-                    ValueRef::Text(r) => keys.runs.get(r).copied(),
+                let selected = match row.get_ref(2)? {
+                    ValueRef::Text(r) => keys.runs.contains(r),
                     ValueRef::Null => {
                         if !keys.runless.is_empty() {
                             match get_tid()? {
-                                Tid::Text(t) if keys.runless.contains(t) => Some(u32::MAX),
-                                Tid::Text(_) | Tid::Null => None,
+                                Tid::Text(t) => keys.runless.contains(t),
+                                Tid::Null => false,
                                 Tid::Other => {
                                     out.items_ok = false;
-                                    None
+                                    false
                                 }
                             }
                         } else {
-                            None
+                            false
                         }
                     }
                     _ => {
                         out.items_ok = false;
-                        None
+                        false
                     }
                 };
-                if let Some(owner_key) = owner_key {
+                if selected {
                     let ord = match row.get_ref(6)? {
                         ValueRef::Integer(v) => Some(v),
                         ValueRef::Null => None,
@@ -673,7 +601,6 @@ pub(super) fn scan(
                                 None => CompactStamp::Null,
                             },
                             ordinal: ord,
-                            owner_key,
                             rowid: rid,
                         });
                     }
@@ -692,7 +619,7 @@ pub(super) fn scan(
 pub(super) struct Ranked {
     items: Option<Vec<ItemRankEntry>>,
     events: Option<Vec<EventRankEntry>>,
-    plans: Option<Vec<(CompactStamp, Box<[u8]>, i64)>>,
+    plans: Option<Vec<(CompactStamp, i64)>>,
     pub(super) asst: Option<AsstItemIndex>,
     /// Every row to fetch, ascending.
     pub(super) rowids: Vec<i64>,
@@ -717,14 +644,12 @@ pub(super) fn rank(scanned: Scanned, tid_to_idx: TidIndex) -> Ranked {
         plans: mut plan_cands,
         asst: mut asst_by_node,
         usable,
-        mut items_ok,
+        items_ok,
         asst_ok,
     } = scanned;
     if !usable {
         return Ranked::default();
     }
-    let mut events_ok = true;
-    let mut plans_ok = true;
     let asst = asst_ok.then(|| {
         for slot in asst_by_node.values_mut() {
             if let AsstSlot::Many(vec) = slot {
@@ -737,92 +662,47 @@ pub(super) fn rank(scanned: Scanned, tid_to_idx: TidIndex) -> Ranked {
         }
     });
 
-    // Finalize ranked winning rowids + tie-break safety checks.
+    // The reference's orders, which end in the rowid, so no two rows tie.
     let item_winners: Vec<ItemRankEntry> = if items_ok {
         let cmp = |a: &ItemRankEntry, b: &ItemRankEntry| {
             b.updated_at
                 .cmp(&a.updated_at)
                 .then_with(|| b.ordinal.cmp(&a.ordinal))
-                .then_with(|| a.owner_key.cmp(&b.owner_key))
-                .then_with(|| b.rowid.cmp(&a.rowid))
+                .then_with(|| a.rowid.cmp(&b.rowid))
         };
-        if item_cands.len() > 3001 {
+        if item_cands.len() > 3000 {
             item_cands.select_nth_unstable_by(3000, cmp);
-            item_cands.truncate(3001);
+            item_cands.truncate(3000);
         }
         item_cands.sort_unstable_by(cmp);
-        // Cut-boundary tie: SQLite's index visit order decides which rows make the top 3000.
-        if item_cands.len() > 3000
-            && item_cands[2999].updated_at == item_cands[3000].updated_at
-            && item_cands[2999].ordinal == item_cands[3000].ordinal
-        {
-            items_ok = false;
-        }
-        item_cands.truncate(3000);
-        // Internal tie only matters when two tied rows share an owner (`run_id`, or both
-        // `run_id IS NULL`), since `attach_item` partitions items strictly by `run_id`.
-        // Sorting by `(updated_at DESC, ordinal DESC, owner_key ASC)` places any same-owner
-        // ties adjacently.
-        if items_ok
-            && item_cands.windows(2).any(|w| {
-                w[0].updated_at == w[1].updated_at
-                    && w[0].ordinal == w[1].ordinal
-                    && w[0].owner_key == w[1].owner_key
-            })
-        {
-            items_ok = false;
-        }
-        if items_ok { item_cands } else { Vec::new() }
+        item_cands
     } else {
         Vec::new()
     };
 
-    let event_winners: Vec<EventRankEntry> = if events_ok {
-        let cmp = |a: &EventRankEntry, b: &EventRankEntry| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| b.rowid.cmp(&a.rowid))
-        };
-        if event_cands.len() > 8001 {
-            event_cands.select_nth_unstable_by(8000, cmp);
-            event_cands.truncate(8001);
-        }
-        event_cands.sort_unstable_by(cmp);
-        if event_cands.len() > 8000 && event_cands[7999].updated_at == event_cands[8000].updated_at
-        {
-            events_ok = false;
-        }
+    let cmp = |a: &EventRankEntry, b: &EventRankEntry| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.rowid.cmp(&b.rowid))
+    };
+    if event_cands.len() > 8000 {
+        event_cands.select_nth_unstable_by(8000, cmp);
         event_cands.truncate(8000);
-        if events_ok { event_cands } else { Vec::new() }
-    } else {
-        Vec::new()
-    };
+    }
+    event_cands.sort_unstable_by(cmp);
 
-    plan_cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
-    {
-        let mut seen_run_ts: HashSet<(&[u8], Option<&[u8]>)> =
-            HashSet::with_capacity(plan_cands.len());
-        for (ua, rid_bytes, _) in &plan_cands {
-            if !seen_run_ts.insert((rid_bytes.as_ref(), ua.as_bytes())) {
-                plans_ok = false;
-                break;
-            }
-        }
-    }
-    if !plans_ok {
-        plan_cands.clear();
-    }
+    plan_cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     // Collect union of winning rowids and fetch in monotonic rowid order.
     let mut union_rids: Vec<i64> =
-        Vec::with_capacity(item_winners.len() + event_winners.len() + plan_cands.len());
+        Vec::with_capacity(item_winners.len() + event_cands.len() + plan_cands.len());
     for w in &item_winners {
         union_rids.push(w.rowid);
     }
-    for w in &event_winners {
+    for w in &event_cands {
         union_rids.push(w.rowid);
     }
-    for &(_, _, rid) in &plan_cands {
+    for &(_, rid) in &plan_cands {
         union_rids.push(rid);
     }
     union_rids.sort_unstable();
@@ -830,8 +710,8 @@ pub(super) fn rank(scanned: Scanned, tid_to_idx: TidIndex) -> Ranked {
 
     Ranked {
         items: items_ok.then_some(item_winners),
-        events: events_ok.then_some(event_winners),
-        plans: plans_ok.then_some(plan_cands),
+        events: Some(event_cands),
+        plans: Some(plan_cands),
         asst,
         rowids: union_rids,
     }
@@ -899,14 +779,12 @@ pub(super) fn build(ranked: &Ranked, fetched: &Fetched, path: &Path) -> Result<B
                 built.push(row.clone());
             }
         }
-        if events_ties_safe(&built) {
-            out.rows += built.len();
-            out.events = Some(built);
-        }
+        out.rows += built.len();
+        out.events = Some(built);
     }
     if let Some(winners) = &ranked.plans {
         let mut built = Vec::with_capacity(winners.len());
-        for (_, _, rid) in winners {
+        for (_, rid) in winners {
             if let Some(row) = fetched.get(rid) {
                 built.push(PlanRow {
                     thread_id: row.thread_id.clone().unwrap_or_default(),
@@ -1002,10 +880,10 @@ pub(super) fn finish(
             item_params.extend(strings(runless.iter().cloned()));
             let runless_marks = marks(runless.len());
             let tail = format!(
-                "FROM {PREFIX}turn_items WHERE (run_id IN ({run_marks}) OR (run_id IS NULL AND thread_id IN ({runless_marks}))) AND type IN ({TOOLISH}) ORDER BY updated_at DESC,ordinal DESC LIMIT 3000"
+                "FROM {PREFIX}turn_items WHERE (run_id IN ({run_marks}) OR (run_id IS NULL AND thread_id IN ({runless_marks}))) AND type IN ({TOOLISH}) ORDER BY updated_at DESC,ordinal DESC,rowid LIMIT 3000"
             );
             let oracle_sql = format!("SELECT {} {tail}", item_fields());
-            let raw = match fetch_by_rowid_two_phase(db, path, &tail, &oracle_sql, &item_params)? {
+            let raw = match fetch_by_rowid_two_phase(db, path, &tail, &item_params)? {
                 Some(rows) => rows,
                 None => {
                     let mut rows = Vec::new();
@@ -1033,10 +911,10 @@ pub(super) fn finish(
             let mut since_params = params.to_vec();
             since_params.push(SqlValue::Text(since.to_owned()));
             let tail = format!(
-                "FROM {PREFIX}turn_items {where_ids} AND updated_at>=? AND type NOT IN ('checkpoint','todo_list') ORDER BY updated_at DESC LIMIT 8000"
+                "FROM {PREFIX}turn_items {where_ids} AND updated_at>=? AND type NOT IN ('checkpoint','todo_list') ORDER BY updated_at DESC,rowid LIMIT 8000"
             );
             let oracle_sql = format!("SELECT {} {tail}", item_fields());
-            let out = match fetch_by_rowid_two_phase(db, path, &tail, &oracle_sql, &since_params)? {
+            let out = match fetch_by_rowid_two_phase(db, path, &tail, &since_params)? {
                 Some(rows) => rows,
                 None => {
                     let mut rows = Vec::new();
@@ -1058,7 +936,7 @@ pub(super) fn finish(
         None => {
             let _phase = timing::phase("read_plans");
             let plans_sql = format!(
-                "SELECT thread_id,run_id,node_id,provider_thread_id,updated_at,json_extract(payload_json,'$.steps') AS steps FROM {PREFIX}turn_items WHERE type='todo_list' AND run_id IN ({run_marks}) ORDER BY updated_at DESC"
+                "SELECT thread_id,run_id,node_id,provider_thread_id,updated_at,json_extract(payload_json,'$.steps') AS steps FROM {PREFIX}turn_items WHERE type='todo_list' AND run_id IN ({run_marks}) ORDER BY updated_at DESC,rowid"
             );
             let run_params = strings(run_ids.iter().cloned());
             let found = match todo_lists(db, &plans_sql, &run_marks, &run_params) {

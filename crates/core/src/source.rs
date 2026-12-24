@@ -488,8 +488,40 @@ fn payloads(
     clause: &str,
     args: &[SqlValue],
 ) -> rusqlite::Result<Vec<Json>> {
+    read_payloads(db, table, "", clause, args, |_, payload| Ok(payload))
+}
+
+/// `payloads`, in row id order.
+fn payloads_in_row_order(
+    db: &Connection,
+    table: &str,
+    clause: &str,
+    args: &[SqlValue],
+) -> rusqlite::Result<Vec<Json>> {
+    read_payloads(db, table, ",rowid", clause, args, |row, payload| {
+        Ok((row.get(1)?, payload))
+    })
+    .map(in_row_order)
+}
+
+/// Rows in the reference's `ORDER BY rowid`. They are sorted here, not by SQLite: asked for
+/// this order, it scans the whole threads table instead of T3's index of the active ones, and
+/// writes a sort of a few megabytes to a temporary file.
+fn in_row_order<T>(mut rows: Vec<(i64, T)>) -> Vec<T> {
+    rows.sort_unstable_by_key(|(rowid, _)| *rowid);
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
+fn read_payloads<T>(
+    db: &Connection,
+    table: &str,
+    key: &str,
+    clause: &str,
+    args: &[SqlValue],
+    keep: impl Fn(&rusqlite::Row<'_>, Json) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Vec<T>> {
     let sql = format!(
-        "SELECT {} AS payload FROM {PREFIX}{table} {clause}",
+        "SELECT {} AS payload{key} FROM {PREFIX}{table} {clause}",
         projection(table)
     );
     let timed = timing::on().then(Instant::now);
@@ -500,7 +532,7 @@ fn payloads(
     let mut json_dur = Duration::ZERO;
     while let Some(row) = rows.next()? {
         let j0 = timed.map(|_| Instant::now());
-        out.push(parse_json_ref(row.get_ref(0)?)?);
+        out.push(keep(row, parse_json_ref(row.get_ref(0)?)?)?);
         if let Some(t) = j0 {
             json_dur += t.elapsed();
         }
@@ -655,16 +687,17 @@ pub(crate) fn read_tracked(
     let rows = std::cell::Cell::new(0usize);
     report.valid_until = f64::INFINITY;
     rows.set(rows.get() + check_tables(db, path)?);
-    let load = |table: &str, clause: &str, args: &[SqlValue]| {
-        let result = payloads(db, table, clause, args).map_err(|e| db_error(path, e))?;
+    let counted = |result: rusqlite::Result<Vec<Json>>| {
+        let result = result.map_err(|e| db_error(path, e))?;
         rows.set(rows.get() + result.len());
         Ok::<_, SourceError>(result)
     };
-    let threads = load(
+    let threads = counted(payloads_in_row_order(
+        db,
         "threads",
         "WHERE deleted_at IS NULL AND archived_at IS NULL",
         &[],
-    )?;
+    ))?;
     let ids: Vec<String> = threads.iter().map(|r| str_at(r, "id").into()).collect();
     report.threads = ids.len();
     report.rows = rows.get();
@@ -678,11 +711,12 @@ pub(crate) fn read_tracked(
     let (latest, latest_order, run_rows) = read_latest_runs(db, path, &where_ids, &params)?;
     rows.set(rows.get() + run_rows);
 
-    let subs = load("subagents", &where_ids, &params)?;
-    let providers: HashMap<String, Json> = load("provider_threads", &where_ids, &params)?
-        .into_iter()
-        .map(|p| (str_at(&p, "id").into(), p))
-        .collect();
+    let subs = counted(payloads_in_row_order(db, "subagents", &where_ids, &params))?;
+    let providers: HashMap<String, Json> =
+        counted(payloads(db, "provider_threads", &where_ids, &params))?
+            .into_iter()
+            .map(|p| (str_at(&p, "id").into(), p))
+            .collect();
 
     let (turns, history, turn_rows) = read_turns_and_history(db, path, &where_ids, &params)?;
     rows.set(rows.get() + turn_rows);

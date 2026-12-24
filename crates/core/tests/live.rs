@@ -3,7 +3,7 @@ use std::sync::Arc;
 use support::Db;
 use loupe_core::{
     live::{FallbackReason, Reader, Served},
-    model::{Changed, Snapshot},
+    model::{Changed, Item, Snapshot},
     source,
 };
 const NOW: f64 = 1_794_484_800_000.;
@@ -636,7 +636,7 @@ fn cached_content_and_unique_caps_are_served_without_oracle_rows() {
 }
 
 #[test]
-fn both_tied_cap_cuts_use_full_fallback() {
+fn tied_cap_cuts_keep_the_first_rows() {
     let mut db = Db::new();
     db.write("b", 0);
     db.write("a", 1);
@@ -645,7 +645,11 @@ fn both_tied_cap_cuts_use_full_fallback() {
     poll(&mut r, &db, NOW, &mut prev);
     let tx = db.db.transaction().unwrap();
     for i in 0..8200 {
-        tx.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,ordinal,type,status,updated_at,payload_json) VALUES(?,?,0,'command_execution','failed','2026-11-12T12:00:00.000Z',?)", rusqlite::params![format!("i{i}"), if i%2==0 {"b"} else {"a"}, format!(r#"{{"input":"command {i}"}}"#)]).unwrap();
+        // Uneven owners and one failure just past the events' cap, so that keeping the last
+        // rows instead of the first would show in every number below.
+        let owner = if i < 5000 { "b" } else { "a" };
+        let status = if i == 8000 { "failed" } else { "completed" };
+        tx.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,ordinal,type,status,updated_at,payload_json) VALUES(?,?,0,'command_execution',?,'2026-11-12T12:00:00.000Z',?)", rusqlite::params![format!("i{i}"), owner, status, format!(r#"{{"input":"command {i}"}}"#)]).unwrap();
     }
     tx.commit().unwrap();
     db.write("a", 2);
@@ -653,18 +657,69 @@ fn both_tied_cap_cuts_use_full_fallback() {
     let u = poll(&mut r, &db, NOW, &mut prev);
     assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
     assert_eq!(u.counters.rows_read, u.counters.cache_rows_read);
-    // Real-schema plan: runless MULTI-INDEX OR scans owners lexically;
-    // the stable temporary sorter keeps encounter order for equal keys.
-    // Insertion starts on b, so b has the lower rowids. Thread order keeps a.
-    let a = u.snapshot.agents.iter().find(|a| a.id == "a").unwrap();
-    let b = u.snapshot.agents.iter().find(|a| a.id == "b").unwrap();
-    assert_eq!((a.items.len(), b.items.len()), (3000, 0));
-    assert_eq!((a.events.len(), b.events.len()), (4100, 3900));
-    // An alternate legal index changes the event encounter order. It cannot be
-    // assumed to be the historical plan simply because all columns still exist.
+    // Every stamp and ordinal ties, so both caps keep the lowest rowids: 3,000 items, all of
+    // them b's, and 8,000 events, which leaves the failure out.
+    let kept = |s: &Snapshot| {
+        let of = |id: &str| {
+            let agent = s.agents.iter().find(|a| a.id == id).unwrap();
+            (agent.items.len(), agent.events.len())
+        };
+        let b = s.agents.iter().find(|a| a.id == "b").unwrap();
+        let edge = |item: Option<&Item>| item.map_or(String::new(), |i| i.command.clone());
+        let failed = s.agents.iter().flat_map(|a| &a.events).filter(|e| e.failed).count();
+        (of("b"), of("a"), edge(b.items.first()), edge(b.items.last()), failed)
+    };
+    let first = ((3000, 5000), (0, 3000), "command 0".to_owned(), "command 2999".to_owned(), 0);
+    assert_eq!(kept(&u.snapshot), first);
+    // An index that already holds the cap's columns changes the plan, not the cut.
     db.db.execute_batch("CREATE INDEX alternate_items ON orchestration_v2_projection_turn_items(thread_id,updated_at DESC,ordinal DESC)").unwrap();
-    db.write("b", 4);
     assert_eq!(poll(&mut r, &db, NOW, &mut prev).served, Served::Full);
+    db.write("b", 4);
+    let u = poll(&mut r, &db, NOW, &mut prev);
+    assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
+    assert_eq!(kept(&u.snapshot), first);
+}
+
+/// T3 doesn't allow a blank run id. The reference reads `run_id IS NULL`, so such a row is no
+/// item there, and must not take another agent's place under the cap here.
+#[test]
+fn a_blank_run_id_takes_no_place_under_the_item_cap() {
+    let mut db = Db::new();
+    db.write("runless", 0);
+    db.write("busy", 1);
+    db.db.execute("INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json) VALUES('run','busy',1,'codex','running','2026-11-12T11:58:00.000Z','{\"id\":\"run\",\"threadId\":\"busy\",\"status\":\"running\",\"provider\":\"codex\"}')", []).unwrap();
+    let add = |db: &Db, id: &str, thread: &str, run: Option<&str>, status: &str, updated: &str| {
+        db.db.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json) VALUES(?1,?2,?3,0,'command_execution',?4,?5,json_object('input',?1))", rusqlite::params![id, thread, run, status, updated]).unwrap();
+    };
+    // Exactly the cap: 2,999 newer runless commands, then the one `busy` is running.
+    db.db.execute_batch("BEGIN").unwrap();
+    for i in 0..2999 {
+        add(&db, &format!("i{i}"), "runless", None, "completed", "2026-11-12T11:59:00.000Z");
+    }
+    db.db.execute_batch("COMMIT").unwrap();
+    add(&db, "current", "busy", Some("run"), "running", "2026-11-12T11:58:00.000Z");
+    let current = |s: &Snapshot| {
+        let busy = s.agents.iter().find(|a| a.id == "busy").unwrap();
+        busy.now.as_ref().map(|item| item.command.clone())
+    };
+    let mut r = Reader::open(&db.path).unwrap().with_self_check(true);
+    let mut prev = None;
+    let u = poll(&mut r, &db, NOW, &mut prev);
+    assert_eq!(current(&u.snapshot).as_deref(), Some("current"));
+    // One arrives while the reader runs.
+    add(&db, "blank", "runless", Some(""), "completed", "2026-11-12T11:59:30.000Z");
+    db.write("runless", 2);
+    let u = poll(&mut r, &db, NOW, &mut prev);
+    assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
+    assert_eq!(current(&u.snapshot).as_deref(), Some("current"));
+    // And one is there when the reader starts, which fills the cache another way.
+    let mut r = Reader::open(&db.path).unwrap().with_self_check(true);
+    let mut prev = None;
+    poll(&mut r, &db, NOW, &mut prev);
+    db.write("busy", 3);
+    let u = poll(&mut r, &db, NOW, &mut prev);
+    assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
+    assert_eq!(current(&u.snapshot).as_deref(), Some("current"));
 }
 
 #[test]
@@ -744,7 +799,7 @@ fn fallback_reasons_describe_baseline_feed_and_clock_rules() {
 }
 
 #[test]
-fn subagent_encounter_order_tracks_index_slices_and_scans() {
+fn subagents_stay_in_row_order_under_any_index() {
     use rusqlite::params;
     use serde_json::json;
     let mut db = Db::new();
@@ -772,7 +827,7 @@ fn subagent_encounter_order_tracks_index_slices_and_scans() {
         let u = poll(&mut reader, &db, NOW, &mut prev);
         assert_eq!(u.served, Served::Incremental);
     }
-    // Schema invalidation must discard both the plan and the old positions.
+    // A schema change reads in full once; the order does not follow the index.
     db.db
         .execute_batch("DROP INDEX orchestration_v2_projection_subagents_thread_idx")
         .unwrap();
@@ -790,28 +845,55 @@ fn subagent_encounter_order_tracks_index_slices_and_scans() {
         poll(&mut reader, &db, NOW, &mut prev).served,
         Served::Incremental
     );
-    // A covering oracle index is deliberately outside the accepted shapes.
     db.db.execute_batch("DROP INDEX synthetic_sub_order; CREATE INDEX synthetic_sub_cover ON orchestration_v2_projection_subagents(thread_id,payload_json)").unwrap();
     poll(&mut reader, &db, NOW, &mut prev);
     db.write("a", 22);
     let u = poll(&mut reader, &db, NOW, &mut prev);
-    assert_eq!(
-        u.counters.fallback_reason,
-        Some(FallbackReason::MultipleSubagents)
-    );
+    assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
 }
 
-/// Newer T3 schemas index the active threads with a partial index whose WHERE is the
-/// active-thread filter. SQLite then scans that index in place of the table, so the
-/// reference meets the threads in index order, not in rowid order.
+/// T3 adds and changes indexes on the threads table between versions. SQLite may then walk
+/// any of them for the active threads, and a different one for each column list. The order
+/// is rowid order under all of them, so none costs a full read past the one that follows
+/// the migration itself.
 #[test]
-fn active_thread_partial_index_scan_stays_incremental() {
+fn active_threads_stay_in_row_order_under_any_index() {
+    const SHELL: &str = "CREATE INDEX active_shell_idx
+        ON orchestration_v2_projection_threads(updated_at, thread_id, project_id)
+        WHERE deleted_at IS NULL AND archived_at IS NULL;";
+    // Each shape, and the plan it gives an unordered read of the payload or of the rowid
+    // alone. The two disagreeing is what T3's migration 160 brought about.
+    let shapes = [
+        ("none", "", "SCAN", "SCAN"),
+        ("partial", SHELL, "active_shell_idx", "active_shell_idx"),
+        (
+            "partial and covering",
+            "CREATE INDEX settled_idx
+                ON orchestration_v2_projection_threads(project_id, deleted_at, archived_at, thread_id);",
+            "active_shell_idx",
+            "settled_idx",
+        ),
+        (
+            "led by deleted_at",
+            "CREATE INDEX deleted_idx ON orchestration_v2_projection_threads(deleted_at, updated_at DESC);",
+            "deleted_idx",
+            "deleted_idx",
+        ),
+        (
+            "led by archived_at",
+            "DROP INDEX deleted_idx;
+             CREATE INDEX archived_idx
+                ON orchestration_v2_projection_threads(archived_at, thread_id DESC) WHERE deleted_at IS NULL;",
+            "archived_idx",
+            "archived_idx",
+        ),
+    ];
     let mut db = Db::new();
-    // Rowid order z, a, m; index order by updated_at is z, m, a.
+    // Rowid order m, z, a. By stamp it is z, m, a, and by thread id a, m, z.
     for (n, (owner, updated)) in [
+        ("m", "2026-11-12T11:00:00.000Z"),
         ("z", "2026-11-12T10:00:00.000Z"),
         ("a", "2026-11-12T12:00:00.000Z"),
-        ("m", "2026-11-12T11:00:00.000Z"),
     ]
     .into_iter()
     .enumerate()
@@ -824,50 +906,49 @@ fn active_thread_partial_index_scan_stays_incremental() {
             )
             .unwrap();
     }
-    db.migrate(
-        "ActiveShellIndex",
-        "CREATE INDEX orchestration_v2_projection_threads_active_shell_idx
-            ON orchestration_v2_projection_threads(updated_at, thread_id, project_id)
-            WHERE deleted_at IS NULL AND archived_at IS NULL",
-    );
-    let plan: String = db
-        .db
-        .query_row(
-            "EXPLAIN QUERY PLAN SELECT payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL",
-            [],
-            |r| r.get(3),
-        )
-        .unwrap();
-    assert!(plan.contains("USING INDEX orchestration_v2_projection_threads_active_shell_idx"), "{plan}");
+    let plan = |db: &Db, select: &str| -> String {
+        let sql = format!(
+            "EXPLAIN QUERY PLAN SELECT {select} FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL"
+        );
+        db.db.query_row(&sql, [], |r| r.get(3)).unwrap()
+    };
+    let ids = |s: &Snapshot| s.agents.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
     let mut reader = Reader::open(&db.path).unwrap().with_self_check(true);
     let mut prev = None;
-    poll(&mut reader, &db, NOW, &mut prev);
-    for step in 10..14 {
-        db.write("m", step);
+    let mut step = 10;
+    for (name, sql, payload, rowid) in shapes {
+        db.migrate(name, sql);
+        assert!(plan(&db, "payload_json").contains(payload), "{name}: {}", plan(&db, "payload_json"));
+        assert!(plan(&db, "rowid").contains(rowid), "{name}: {}", plan(&db, "rowid"));
         let u = poll(&mut reader, &db, NOW, &mut prev);
-        assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
+        assert_eq!(u.served, Served::Full, "{name}");
+        assert_eq!(ids(&u.snapshot), ["m", "z", "a"], "{name}");
+        // A write, a thread that moves in the stamp's index, one that leaves the active
+        // set, and its return.
+        for (owner, change) in [
+            ("m", "updated_at=updated_at"),
+            ("z", "updated_at='2026-11-12T13:00:00.000Z'"),
+            ("z", "updated_at='2026-11-12T10:00:00.000Z'"),
+            ("z", "archived_at='2026-11-12T13:30:00.000Z'"),
+            ("z", "archived_at=NULL"),
+        ] {
+            step += 1;
+            db.touch(
+                owner,
+                step,
+                &format!("UPDATE orchestration_v2_projection_threads SET {change} WHERE thread_id='{owner}'"),
+            );
+            let u = poll(&mut reader, &db, NOW, &mut prev);
+            assert_eq!(u.served, Served::Incremental, "{name}/{change}: {:?}", u.counters.fallback_reason);
+            let expected: &[&str] = if change.starts_with("archived_at='") { &["m", "a"] } else { &["m", "z", "a"] };
+            assert_eq!(ids(&u.snapshot), expected, "{name}/{change}");
+        }
     }
-    // Moving a thread to the end of the index order, and archiving one, change which
-    // rows the index scan meets and in what order.
-    db.touch(
-        "z",
-        20,
-        "UPDATE orchestration_v2_projection_threads SET updated_at='2026-11-12T13:00:00.000Z' WHERE thread_id='z'",
-    );
-    let u = poll(&mut reader, &db, NOW, &mut prev);
-    assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
-    db.touch(
-        "a",
-        21,
-        "UPDATE orchestration_v2_projection_threads SET archived_at='2026-11-12T13:30:00.000Z' WHERE thread_id='a'",
-    );
-    let u = poll(&mut reader, &db, NOW, &mut prev);
-    assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
-    assert_eq!(u.snapshot.agents.len(), 2);
+    assert_eq!(reader.mismatches(), 0);
 }
 
 #[test]
-fn request_encounter_order_tracks_predicated_index_slices_and_scans() {
+fn requests_stay_in_row_order_under_any_index() {
     use rusqlite::params;
     let mut db = Db::new();
     // All statuses, repeated timestamps, reversed keys and nonlexical owners.
@@ -904,7 +985,7 @@ fn request_encounter_order_tracks_predicated_index_slices_and_scans() {
         Served::Incremental
     );
     // Resolution removes rows from the cached slice; deletion and owner moves
-    // must also preserve the remaining encounter order.
+    // must also keep the remaining rows in order.
     db.db.execute_batch("CREATE INDEX synthetic_request_order ON orchestration_v2_projection_runtime_requests(thread_id, created_at DESC, runtime_request_id DESC)").unwrap();
     poll(&mut reader, &db, NOW, &mut prev);
     db.db.execute_batch("UPDATE orchestration_v2_projection_runtime_requests SET resolved_at='done' WHERE runtime_request_id='a-01'; DELETE FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id='a-02'; UPDATE orchestration_v2_projection_runtime_requests SET thread_id='a' WHERE runtime_request_id='m-03'").unwrap();
@@ -918,14 +999,11 @@ fn request_encounter_order_tracks_predicated_index_slices_and_scans() {
     poll(&mut reader, &db, NOW, &mut prev);
     db.write("z", 22);
     let u = poll(&mut reader, &db, NOW, &mut prev);
-    assert_eq!(
-        u.counters.fallback_reason,
-        Some(FallbackReason::MultipleRequests)
-    );
+    assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
 }
 
 #[test]
-fn event_timestamp_ties_follow_proved_scan_order_even_at_the_cap() {
+fn event_timestamp_ties_follow_row_order_even_at_the_cap() {
     use rusqlite::params;
     for count in [36, 8200] {
         let mut db = Db::new();
@@ -1017,7 +1095,7 @@ fn event_timestamp_ties_follow_proved_scan_order_even_at_the_cap() {
 }
 
 #[test]
-fn event_timestamp_ties_reject_a_different_owner_scan() {
+fn event_timestamp_ties_survive_a_range_index() {
     let mut db = Db::new();
     db.write("a", 0);
     db.db.execute_batch("CREATE INDEX synthetic_event_range ON orchestration_v2_projection_turn_items(thread_id,updated_at);
@@ -1029,10 +1107,7 @@ fn event_timestamp_ties_reject_a_different_owner_scan() {
     poll(&mut reader, &db, NOW, &mut prev);
     db.write("a", 1);
     let u = poll(&mut reader, &db, NOW, &mut prev);
-    assert_eq!(
-        u.counters.fallback_reason,
-        Some(FallbackReason::EventTimestampTie)
-    );
+    assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
 }
 
 #[test]
@@ -1270,7 +1345,7 @@ fn plan_text(snapshot: &Snapshot, id: &str) -> Option<String> {
 }
 
 /// Tied `todo_list` rows. Insertion order, rowid order and `(run_id, ordinal, rowid)`
-/// order are three different sequences. The visible step is the one the oracle keeps.
+/// order are three different sequences. The lowest rowid is the one shown.
 fn insert_tied_plans(db: &Db) {
     let tie = "2026-11-12T12:00:00.000Z";
     // (id, thread, run, ordinal, rowid, text, node). Scrambled on purpose.
@@ -1328,39 +1403,39 @@ fn seed_plan_threads(db: &mut Db) {
 }
 
 #[test]
-fn plan_timestamp_ties_follow_the_proved_run_ordinal_order() {
+fn plan_timestamp_ties_keep_the_lowest_rowid() {
     let mut db = Db::new();
     seed_plan_threads(&mut db);
     insert_tied_plans(&db);
     let mut reader = Reader::open(&db.path).unwrap().with_self_check(true);
     let mut prev = None;
     let first = poll(&mut reader, &db, NOW, &mut prev);
-    // Index order: lowest ordinal, then lowest rowid. The low rowids are the
-    // high ordinals, so a rowid tie-break would pick late-* instead.
-    for (id, text) in [("z", "win-z"), ("a", "win-a"), ("m", "win-m"), ("s", "win-s")] {
+    // The low rowids are the high ordinals, so a walk of the run index would pick win-*.
+    const LOWEST: [(&str, &str); 4] = [("z", "late-z"), ("a", "late-a"), ("m", "late-m"), ("s", "late-s")];
+    for (id, text) in LOWEST {
         assert_eq!(plan_text(&first.snapshot, id).as_deref(), Some(text), "{id}");
     }
     db.write("a", 10);
     let tied = poll(&mut reader, &db, NOW, &mut prev);
     assert_eq!(tied.served, Served::Incremental, "{:?}", tied.counters.fallback_reason);
     assert_eq!(tied.counters.rows_read, tied.counters.cache_rows_read);
-    for (id, text) in [("z", "win-z"), ("a", "win-a"), ("m", "win-m"), ("s", "win-s")] {
+    for (id, text) in LOWEST {
         assert_eq!(plan_text(&tied.snapshot, id).as_deref(), Some(text), "{id}");
     }
-    // Same row, new step text. Same ordinal and a higher rowid still loses.
+    // Same row, new step text. It keeps its place.
     db.db.execute(
-        "UPDATE orchestration_v2_projection_turn_items SET payload_json=? WHERE turn_item_id='p-z-win'",
-        [r#"{"steps":[{"text":"win-z-edited","status":"pending"}]}"#],
+        "UPDATE orchestration_v2_projection_turn_items SET payload_json=? WHERE turn_item_id='p-z-low'",
+        [r#"{"steps":[{"text":"late-z-edited","status":"pending"}]}"#],
     ).unwrap();
     db.write("z", 11);
     let edited = poll(&mut reader, &db, NOW, &mut prev);
     assert_eq!(edited.served, Served::Incremental, "{:?}", edited.counters.fallback_reason);
-    assert_eq!(plan_text(&edited.snapshot, "z").as_deref(), Some("win-z-edited"));
-    db.db.execute("DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id='p-m-win'", []).unwrap();
+    assert_eq!(plan_text(&edited.snapshot, "z").as_deref(), Some("late-z-edited"));
+    db.db.execute("DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id='p-m-low'", []).unwrap();
     db.write("m", 12);
     let deleted = poll(&mut reader, &db, NOW, &mut prev);
     assert_eq!(deleted.served, Served::Incremental, "{:?}", deleted.counters.fallback_reason);
-    assert_eq!(plan_text(&deleted.snapshot, "m").as_deref(), Some("dup-m"));
+    assert_eq!(plan_text(&deleted.snapshot, "m").as_deref(), Some("win-m"));
     // A later timestamp beats every tie, whatever its ordinal and rowid are.
     db.db.execute(
         "INSERT INTO orchestration_v2_projection_turn_items(rowid,turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json) VALUES(5,'p-z-new','z','run-z',99,'todo_list','completed','2026-11-12T13:00:00.000Z','{\"steps\":[{\"text\":\"newer-z\",\"status\":\"pending\"}]}')",
@@ -1370,17 +1445,20 @@ fn plan_timestamp_ties_follow_the_proved_run_ordinal_order() {
     let newer = poll(&mut reader, &db, NOW, &mut prev);
     assert_eq!(newer.served, Served::Incremental, "{:?}", newer.counters.fallback_reason);
     assert_eq!(plan_text(&newer.snapshot, "z").as_deref(), Some("newer-z"));
-    // A different index with the same run_id constraint is not this encounter order.
+    // An index that serves the stamp order by run reads in full once, and changes nothing else.
     db.db.execute_batch(
         "DROP INDEX orchestration_v2_projection_turn_items_run_ordinal_idx;
          CREATE INDEX synthetic_plan_order ON orchestration_v2_projection_turn_items(run_id, updated_at DESC)",
     ).unwrap();
     assert_eq!(poll(&mut reader, &db, NOW, &mut prev).served, Served::Full);
     db.write("a", 14);
-    let rejected = poll(&mut reader, &db, NOW, &mut prev);
-    assert_eq!(rejected.counters.fallback_reason, Some(FallbackReason::PlanTimestampTie));
+    let u = poll(&mut reader, &db, NOW, &mut prev);
+    assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
+    for (id, text) in [("z", "newer-z"), ("a", "late-a"), ("m", "win-m"), ("s", "late-s")] {
+        assert_eq!(plan_text(&u.snapshot, id).as_deref(), Some(text), "{id}");
+    }
 
-    // Full scan: encounter is rowid, so the low-rowid high ordinal wins the tie.
+    // No index at all: a scan, and the same rows.
     let mut scanned = Db::new();
     seed_plan_threads(&mut scanned);
     insert_tied_plans(&scanned);
@@ -1397,7 +1475,7 @@ fn plan_timestamp_ties_follow_the_proved_run_ordinal_order() {
     let scan = poll(&mut reader, &scanned, NOW, &mut prev);
     assert_eq!(scan.served, Served::Incremental, "{:?}", scan.counters.fallback_reason);
     assert_eq!(scan.counters.rows_read, scan.counters.cache_rows_read);
-    for (id, text) in [("z", "late-z"), ("a", "late-a"), ("m", "late-m"), ("s", "late-s")] {
+    for (id, text) in LOWEST {
         assert_eq!(plan_text(&scan.snapshot, id).as_deref(), Some(text), "{id}");
     }
 }
@@ -1430,7 +1508,7 @@ fn seed_item_threads(db: &mut Db) {
     }
 }
 
-/// Tied tool rows whose insertion order, rowid order and index encounter order
+/// Tied tool rows whose insertion order, rowid order and index order
 /// disagree, both inside the 3,000-row cap and past it.
 fn insert_tied_items(db: &Db) {
     let tie = "2026-11-12T12:00:00.000Z";
@@ -1451,8 +1529,8 @@ fn insert_tied_items(db: &Db) {
         )
         .unwrap();
     };
-    // Lowest rowids, inserted first, on the runless thread. Branch 2, so the
-    // cap drops them even though a rowid walk would keep them.
+    // Lowest rowids, on the runless thread. The cap keeps them, though the query's
+    // run branch comes first and an index walk would meet both runs before them.
     for i in 0..500 {
         put(i + 1, &format!("m-{i}"), "m", None, 0, tie, &format!("m-{i:04}"));
     }
@@ -1472,7 +1550,7 @@ fn insert_tied_items(db: &Db) {
 }
 
 #[test]
-fn item_timestamp_ordinal_ties_follow_the_proved_or_order() {
+fn item_timestamp_ordinal_ties_follow_row_order() {
     let mut db = Db::new();
     seed_item_threads(&mut db);
     insert_tied_items(&db);
@@ -1486,19 +1564,20 @@ fn item_timestamp_ordinal_ties_follow_the_proved_or_order() {
     let tied = poll(&mut reader, &db, NOW, &mut prev);
     assert_eq!(tied.served, Served::Incremental, "{:?}", tied.counters.fallback_reason);
     assert_eq!(tied.counters.rows_read, tied.counters.cache_rows_read);
-    // Newer stamp, then ordinal DESC, then rowid. A rowid walk would put ord1 first.
-    assert_eq!(
-        item_labels(&tied.snapshot, "a").iter().take(4).map(String::as_str).collect::<Vec<_>>(),
-        ["ord9", "lo", "hi", "ord1"]
-    );
-    // Branch 1 (run-a, then run-z) fills the cap ahead of runless m, whose
-    // rowids are the lowest in the table. run-z keeps its lowest rowids.
-    assert_eq!(item_labels(&tied.snapshot, "m").len(), 0);
-    let z = item_labels(&tied.snapshot, "z");
-    assert_eq!(z.len(), 996);
-    assert_eq!(z.first().map(String::as_str), Some("z-0000"));
-    assert_eq!(z.last().map(String::as_str), Some("z-0995"));
-    assert_eq!(item_labels(&tied.snapshot, "a").len(), 2004);
+    let kept = |s: &Snapshot| {
+        // Newer stamp, then ordinal DESC, then rowid. A rowid walk would put ord1 first.
+        assert_eq!(
+            item_labels(s, "a").iter().take(4).map(String::as_str).collect::<Vec<_>>(),
+            ["ord9", "lo", "hi", "ord1"]
+        );
+        // Then the lowest rowids up to the cap: all of m, all of z, the first of a.
+        assert_eq!(item_labels(s, "m").len(), 500);
+        let z = item_labels(s, "z");
+        assert_eq!((z.len(), z[0].as_str(), z[1999].as_str()), (2000, "z-0000", "z-1999"));
+        let a = item_labels(s, "a");
+        assert_eq!((a.len(), a[499].as_str()), (500, "a-0495"));
+    };
+    kept(&tied.snapshot);
     // A later row inside the kept prefix stays incremental.
     db.db.execute(
         "UPDATE orchestration_v2_projection_turn_items SET payload_json=? WHERE turn_item_id='a-ord9'",
@@ -1509,20 +1588,19 @@ fn item_timestamp_ordinal_ties_follow_the_proved_or_order() {
     assert_eq!(edited.served, Served::Incremental, "{:?}", edited.counters.fallback_reason);
     assert_eq!(item_labels(&edited.snapshot, "a")[0], "ord9-edited");
 
-    // Replacing the named run index changes the plan. Ties stay a fallback.
+    // Replacing the run index changes the plan and reads in full once. The cut stays.
     db.db.execute_batch(
-        "DROP INDEX orchestration_v2_projection_turn_items_run_ordinal_idx;
+        "UPDATE orchestration_v2_projection_turn_items SET payload_json='{\"title\":\"ord9\",\"input\":\"synthetic\"}' WHERE turn_item_id='a-ord9';
+         DROP INDEX orchestration_v2_projection_turn_items_run_ordinal_idx;
          CREATE INDEX synthetic_item_order ON orchestration_v2_projection_turn_items(run_id, updated_at DESC)",
     ).unwrap();
     assert_eq!(poll(&mut reader, &db, NOW, &mut prev).served, Served::Full);
     db.write("z", 12);
-    let rejected = poll(&mut reader, &db, NOW, &mut prev);
-    assert_eq!(
-        rejected.counters.fallback_reason,
-        Some(FallbackReason::ItemTimestampOrdinalTie)
-    );
+    let u = poll(&mut reader, &db, NOW, &mut prev);
+    assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
+    kept(&u.snapshot);
 
-    // No turn-item index: the query is a scan, and equal keys stay in rowid order.
+    // No turn-item index: the query is a scan, and the cut is the same.
     let mut scanned = Db::new();
     seed_item_threads(&mut scanned);
     insert_tied_items(&scanned);
@@ -1541,13 +1619,7 @@ fn item_timestamp_ordinal_ties_follow_the_proved_or_order() {
     let scan = poll(&mut reader, &scanned, NOW, &mut prev);
     assert_eq!(scan.served, Served::Incremental, "{:?}", scan.counters.fallback_reason);
     assert_eq!(scan.counters.rows_read, scan.counters.cache_rows_read);
-    assert_eq!(
-        item_labels(&scan.snapshot, "a").iter().take(4).map(String::as_str).collect::<Vec<_>>(),
-        ["ord9", "lo", "hi", "ord1"]
-    );
-    assert_eq!(item_labels(&scan.snapshot, "m").len(), 500);
-    assert_eq!(item_labels(&scan.snapshot, "z").len(), 2000);
-    assert_eq!(item_labels(&scan.snapshot, "a").len(), 500);
+    kept(&scan.snapshot);
 }
 
 /// Newer T3 schemas add `(thread_id, type, status)` on turn items. With it, SQLite walks
@@ -1589,7 +1661,7 @@ fn add_run(db: &Db, owner: &str) {
 fn runless_index(db: &Db, runs: usize, threads: usize) -> String {
     let marks = |n: usize| vec!["?"; n].join(",");
     let sql = format!(
-        "EXPLAIN QUERY PLAN SELECT rowid FROM orchestration_v2_projection_turn_items WHERE (run_id IN ({}) OR (run_id IS NULL AND thread_id IN ({}))) AND type IN ('command_execution') ORDER BY updated_at DESC,ordinal DESC LIMIT 3000",
+        "EXPLAIN QUERY PLAN SELECT rowid FROM orchestration_v2_projection_turn_items WHERE (run_id IN ({}) OR (run_id IS NULL AND thread_id IN ({}))) AND type IN ('command_execution') ORDER BY updated_at DESC,ordinal DESC,rowid LIMIT 3000",
         marks(runs),
         marks(threads)
     );
@@ -1603,7 +1675,7 @@ fn runless_index(db: &Db, runs: usize, threads: usize) -> String {
 }
 
 #[test]
-fn runless_items_follow_the_thread_type_index_walk() {
+fn runless_items_stay_in_row_order_when_the_index_walk_changes() {
     let mut db = Db::new();
     db.migrate("ThreadTypeIndex", THREAD_TYPE_INDEX);
     // T3's active-thread index too, with an index order that is not rowid order.
@@ -1641,41 +1713,30 @@ fn runless_items_follow_the_thread_type_index_walk() {
     db.write("a", 11);
     let u = poll(&mut reader, &db, NOW, &mut prev);
     assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
-    assert_eq!(
-        item_labels(&u.snapshot, "m"),
-        [
-            "command_execution/completed",
-            "command_execution/failed",
-            "file_change/completed",
-            "file_change/failed",
-            "web_search/completed"
-        ]
-    );
-    // One more run and one more runless thread move SQLite to the run-ordinal walk,
-    // which meets m's rows by rowid. m is untouched: only a full read reorders them.
+    const ROWS: [&str; 5] = [
+        "web_search/completed",
+        "file_change/failed",
+        "file_change/completed",
+        "command_execution/failed",
+        "command_execution/completed",
+    ];
+    assert_eq!(item_labels(&u.snapshot, "m"), ROWS);
+    // One more run and one more runless thread move SQLite to the run-ordinal walk.
+    // The rows keep their order, so the cache serves the change.
     add_run(&db, "z");
     db.write("z", 20);
     db.write("b", 21);
     assert!(runless_index(&db, 2, 2).contains("run_ordinal_idx (run_id=?)"));
     let u = poll(&mut reader, &db, NOW, &mut prev);
-    assert_eq!(u.served, Served::Full);
-    assert_eq!(
-        item_labels(&u.snapshot, "m"),
-        [
-            "web_search/completed",
-            "file_change/failed",
-            "file_change/completed",
-            "command_execution/failed",
-            "command_execution/completed"
-        ]
-    );
+    assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
+    assert_eq!(item_labels(&u.snapshot, "m"), ROWS);
     db.write("z", 22);
     let u = poll(&mut reader, &db, NOW, &mut prev);
     assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
 }
 
 #[test]
-fn runless_items_follow_the_null_run_index_walk_at_the_cap() {
+fn runless_items_fill_the_cap_in_row_order() {
     let mut db = Db::new();
     db.migrate("ThreadTypeIndex", THREAD_TYPE_INDEX);
     for (step, owner) in ["z", "a", "b", "m"].iter().enumerate() {
@@ -1685,8 +1746,8 @@ fn runless_items_follow_the_null_run_index_walk_at_the_cap() {
     add_run(&db, "a");
     assert!(runless_index(&db, 2, 2).contains("run_ordinal_idx (run_id=?)"));
     let tx = db.db.unchecked_transaction().unwrap();
-    // Runless m has the lowest rowids, runless b the next. A walk by thread would meet
-    // b first; the walk over run_id IS NULL meets every runless row by rowid.
+    // Runless m has the lowest rowids, runless b the next, then one row on each run.
+    // A walk by thread would meet b first, and a walk by run would meet both runs first.
     for i in 0..1500 {
         put_item(&db, 1 + i, "m", None, "command_execution", "completed", &format!("m-{i:04}"));
     }
@@ -1704,9 +1765,8 @@ fn runless_items_follow_the_null_run_index_walk_at_the_cap() {
     }
     let u = poll(&mut reader, &db, NOW, &mut prev);
     assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
-    // Both runs first (branch 1), then the runless rows by rowid up to the 3,000 cap.
-    assert_eq!(item_labels(&u.snapshot, "m").len(), 1500);
-    assert_eq!(item_labels(&u.snapshot, "b").len(), 1498);
+    let kept = ["m", "b", "a", "z"].map(|id| item_labels(&u.snapshot, id).len());
+    assert_eq!(kept, [1500, 1500, 0, 0]);
 }
 
 fn span_starts(snapshot: &Snapshot, id: &str) -> Vec<f64> {
@@ -1762,7 +1822,7 @@ fn nudge_span_starts(db: &Db) {
 }
 
 #[test]
-fn several_spans_follow_the_proved_thread_ordinal_order() {
+fn several_spans_follow_row_order() {
     let mut db = Db::new();
     db.write("z", 0);
     db.write("a", 1);
@@ -1770,7 +1830,7 @@ fn several_spans_follow_the_proved_thread_ordinal_order() {
     let mut reader = Reader::open(&db.path).unwrap().with_self_check(true);
     let mut prev = None;
     poll(&mut reader, &db, NOW, &mut prev);
-    // A changed run forces the span list to be rebuilt from the proved order.
+    // A changed run forces the span list to be rebuilt.
     nudge_span_starts(&db);
     db.write("a", 2);
     db.write("z", 3);
@@ -1781,10 +1841,9 @@ fn several_spans_follow_the_proved_thread_ordinal_order() {
     let z = span_starts(&tied.snapshot, "z");
     assert_eq!(a.len(), 2, "{a:?}");
     assert_eq!(z.len(), 2, "{z:?}");
-    // ordinal 1 then 2, and 4 then 5. Rowid order is the reverse, and it would
-    // also have kept a's out-of-window rowid 2 if the filter were ignored.
-    assert!(a[0] < a[1], "ordinal order, not rowid: {a:?}");
-    assert!(z[0] < z[1], "ordinal order, not rowid: {z:?}");
+    // Ordinal 2 then 1, and 5 then 4: rowid order, not the thread index's.
+    assert!(a[0] > a[1], "rowid order: {a:?}");
+    assert!(z[0] > z[1], "rowid order: {z:?}");
 
     db.db.execute_batch(
         "DROP INDEX orchestration_v2_projection_runs_thread_ordinal_idx;
@@ -1792,8 +1851,9 @@ fn several_spans_follow_the_proved_thread_ordinal_order() {
     ).unwrap();
     assert_eq!(poll(&mut reader, &db, NOW, &mut prev).served, Served::Full);
     db.write("a", 4);
-    let rejected = poll(&mut reader, &db, NOW, &mut prev);
-    assert_eq!(rejected.counters.fallback_reason, Some(FallbackReason::MultipleSpans));
+    let u = poll(&mut reader, &db, NOW, &mut prev);
+    assert_eq!(u.served, Served::Incremental, "{:?}", u.counters.fallback_reason);
+    assert_eq!((span_starts(&u.snapshot, "a"), span_starts(&u.snapshot, "z")), (a, z));
 
     let mut scanned = Db::new();
     scanned.write("z", 0);

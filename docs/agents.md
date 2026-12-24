@@ -79,6 +79,12 @@ The line the Omarchy bar widget reads. From the demo, cut to one agent:
 | `estimatedAsks` | Questions to the person estimated from agent replies since the person last wrote, counted once per thread. |
 | `error` | Only when the database can't be read: a short reason. Every count is 0 then. |
 
+Within a group, agents that started at the same moment are listed in the order
+T3 added their threads, and then the subagents without a thread of their own,
+in the order T3 added those. `failed` counts only failures among the 8,000 most
+recently updated items of the last three hours. When that limit falls among
+items updated at the same moment, the ones T3 added first are kept.
+
 Each agent in `agents`:
 
 | Field | Meaning |

@@ -75,6 +75,18 @@ writes to it, and it makes no network connections.
   the database files are still the ones it opened. If it can't be sure, or
   anything fails, it reads on one connection instead.
   `LOUPE_FULL_READ_THREADS=1` always reads on one connection.
+- **Order and limits:** T3 records every tool call, thought and message as an
+  item. What each agent is doing, and its tool counts, come from the 3,000 most
+  recently updated items of the agents' latest runs, or of their threads if
+  they have no run. Lanes, calls per minute and failed calls come from the
+  8,000 most recently updated items of the last three hours. Among items
+  updated at the same moment, the 8,000 take the ones T3 added to its database
+  first. The 3,000 first take the ones furthest along in their conversation, by
+  T3's own numbering, and then the ones added first. An agent's plan is the
+  most recently updated todo list with steps in its latest run, or the first
+  added if two tie. Loupe reads agents in the order T3 added their threads, and
+  then the subagents without a thread of their own, in the order T3 added
+  those. The marks in the ACTIVE tile keep that order.
 - **Staying current without rereading everything:** by default, every two seconds it asks
   SQLite whether T3 has written anything. If it has, it reads the new entries
   in T3's event log to learn which threads changed, and rereads only those. From

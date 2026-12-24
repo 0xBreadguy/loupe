@@ -4,12 +4,12 @@
 use super::{
     FallbackReason,
     cache::{
-        Body, Data, EncounterOrder, Item, ItemPayloadRead, Node, Pending, Pool, Project,
-        ProviderPayload, Request, Row, Run, Select, Stamp, SubagentPayload, TABLES, Text, Thread,
-        ThreadPayload, Turn, blank, classify, distinct_owners, eligibility_rows, empty_json,
-        item_text_query, owner_query, queries, request_query, stamp_ge, stamp_opt, thread_active,
+        Body, Data, Item, ItemPayloadRead, Node, Pending, Pool, Project, ProviderPayload, Request,
+        Row, Run, Select, Stamp, SubagentPayload, Text, Thread, ThreadPayload, Turn, blank,
+        eligibility_rows, empty_json, item_text_query, owner_query, queries, request_query,
+        stamp_ge, stamp_opt, thread_active,
     },
-    error, sql_error,
+    error,
 };
 use crate::source::{self, REQUEST_FILTER, SourceError};
 use rusqlite::{Connection, types::Value as SqlValue};
@@ -62,37 +62,6 @@ impl std::hash::Hasher for FnvHasher {
         }
         self.0 = h;
     }
-}
-
-/// Inline-only columns of `orchestration_v2_projection_turn_items` (never
-/// touches `payload_json` overflow pages).
-pub(super) fn item_inline_query() -> String {
-    "SELECT rowid AS cache_rowid,thread_id,run_id,node_id,provider_thread_id,type,status,updated_at,ordinal FROM orchestration_v2_projection_turn_items".to_string()
-}
-
-pub(super) fn run_inline_query() -> String {
-    format!("{} WHERE run_id=?", item_inline_query())
-}
-
-/// Check once per schema whether omitting `payload_json` keeps the exact
-/// same `WHERE thread_id=?` index order as `queries()[7]`.
-pub(super) fn item_inline_query_ok(db: &Connection) -> bool {
-    let table = "orchestration_v2_projection_turn_items";
-    let full = classify(
-        db,
-        table,
-        " (thread_id=?)",
-        owner_query(7, &queries()[7].1),
-        vec![SqlValue::Text(String::new())],
-    );
-    let inline = classify(
-        db,
-        table,
-        " (thread_id=?)",
-        owner_query(7, &item_inline_query()),
-        vec![SqlValue::Text(String::new())],
-    );
-    full.is_some() && full == inline
 }
 
 /// By-rowid keys-only read for status-only polls (`startedAt`, `toolName`,
@@ -212,36 +181,6 @@ fn eqp_is_covering_index(db: &Connection, table: &str, sql: &str) -> bool {
     plans.len() == 1 && plans[0].starts_with(&format!("SCAN {table} USING COVERING INDEX "))
 }
 
-/// Verify that `idx`'s leading column (`seqno == 0`) is ascending (`desc == 0`)
-/// with `BINARY` collation, so `INDEXED BY idx ORDER BY thread_id` scans the
-/// index forward in the exact same intra-owner order as `WHERE thread_id=?`.
-pub(super) fn index_first_col_asc_binary(db: &Connection, idx: &str) -> bool {
-    if idx.is_empty()
-        || !idx
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
-    {
-        return false;
-    }
-    let Ok(mut stmt) = db.prepare(&format!("PRAGMA index_xinfo(\"{idx}\")")) else {
-        return false;
-    };
-    let Ok(mut rows) = stmt.query([]) else {
-        return false;
-    };
-    while let Ok(Some(row)) = rows.next() {
-        let Ok(seqno) = row.get::<_, i64>(0) else {
-            return false;
-        };
-        if seqno == 0 {
-            let desc = row.get::<_, i64>(3).ok();
-            let coll = row.get::<_, String>(4).ok();
-            return desc == Some(0) && coll.as_deref() == Some("BINARY");
-        }
-    }
-    false
-}
-
 fn thread_rows(
     db: &Connection,
     sql: &str,
@@ -268,7 +207,6 @@ fn thread_rows(
                 archived_at,
                 deleted_at,
             })),
-            position: 0,
         });
     }
     if let (Some(prepare), Some(stepped)) = (timed, stepped) {
@@ -311,7 +249,6 @@ fn run_rows(
                 requested_at,
                 completed_at,
             })),
-            position: 0,
         });
     }
     if let (Some(prepare), Some(stepped)) = (timed, stepped) {
@@ -351,7 +288,6 @@ fn payload_rows(
             id,
             owner,
             data,
-            position: 0,
         });
     }
     if let (Some(prepare), Some(stepped)) = (timed, stepped) {
@@ -392,7 +328,6 @@ fn request_rows(
                 resolved_at,
                 async_input,
             })),
-            position: 0,
         });
     }
     if let (Some(prepare), Some(stepped)) = (timed, stepped) {
@@ -476,7 +411,6 @@ pub(super) fn node_rows(
                 node_id,
                 parent_node_id: parent,
             })),
-            position: 0,
         });
     }
     if let (Some(prepare), Some(stepped)) = (timed, stepped) {
@@ -551,7 +485,6 @@ fn nodes_from_covering_indexes(
                     node_id: blank(),
                     parent_node_id: None,
                 })),
-                position: 0,
             });
         }
         if let (Some(prepare), Some(stepped)) = (timed, stepped) {
@@ -744,7 +677,6 @@ fn turn_rows(
         out.push(Row {
             id: row.get(0)?,
             owner,
-            position: 0,
             data: Data::Turn(Box::new(Turn {
                 json: if lean || !keep_latest {
                     empty_json()
@@ -772,29 +704,18 @@ fn turn_rows(
     Ok(out)
 }
 
-/// Turn-items skip the generic JSON map and skip `payload_json` when
-/// `inline == true`. Payload-derived keys and text are loaded later by rowid
-/// only for selected rows.
+/// Turn-items skip the generic JSON map and `payload_json`. Payload-derived
+/// keys and text are loaded later by rowid only for selected rows.
 fn decode_item_row(
     row: &rusqlite::Row<'_>,
-    inline: bool,
-    position: usize,
     pool: &mut Pool,
     gate: Option<&ItemGate<'_>>,
 ) -> rusqlite::Result<Option<Row>> {
-    use rusqlite::types::ValueRef;
     let id: i64 = row.get(0)?;
     let owner_ref = sql_must_text(row, 1)?;
-    let (run_col, node_col, pid_col, kind_col, status_col, upd_col, ord_col) = if inline {
-        (2, 3, 4, 5, 6, 7, 8)
-    } else {
-        // Legacy full-key projection duplicates thread_id at col 2; validate it.
-        let _ = sql_must_text(row, 2)?;
-        (3, 4, 5, 6, 7, 8, 12)
-    };
-    let run_ref = sql_opt_text(row, run_col)?;
-    let kind_ref = sql_must_text(row, kind_col)?;
-    let upd_ref = sql_must_text(row, upd_col)?;
+    let run_ref = sql_opt_text(row, 2)?;
+    let kind_ref = sql_must_text(row, 5)?;
+    let upd_ref = sql_must_text(row, 7)?;
     let mut pre_stamp = None;
     if let Some(gate) = gate {
         let (keep, stamp) = gate.keeps_fields(
@@ -809,38 +730,14 @@ fn decode_item_row(
         }
         pre_stamp = stamp;
     }
-    let node_id = pool.intern_opt_ref(sql_opt_text(row, node_col)?.as_deref());
-    let provider_thread_id = pool.intern_opt_ref(sql_opt_text(row, pid_col)?.as_deref());
-    let status = pool.intern(&sql_must_text(row, status_col)?);
-    if !inline {
-        let _ = sql_opt_text(row, 9)?;
-        let _ = sql_opt_text(row, 10)?;
-        match row.get_ref(11)? {
-            ValueRef::Null => {}
-            ValueRef::Integer(v) => {
-                i32::try_from(v).map_err(|err| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        11,
-                        rusqlite::types::Type::Integer,
-                        Box::new(err),
-                    )
-                })?;
-            }
-            other => {
-                return Err(rusqlite::Error::InvalidColumnType(
-                    11,
-                    "integer".into(),
-                    other.data_type(),
-                ));
-            }
-        }
-    }
+    let node_id = pool.intern_opt_ref(sql_opt_text(row, 3)?.as_deref());
+    let provider_thread_id = pool.intern_opt_ref(sql_opt_text(row, 4)?.as_deref());
+    let status = pool.intern(&sql_must_text(row, 6)?);
     let updated_at = pre_stamp.unwrap_or_else(|| Stamp::parse(upd_ref.as_ref()));
-    let ordinal: i64 = row.get(ord_col)?;
+    let ordinal: i64 = row.get(8)?;
     Ok(Some(Row {
         id,
         owner: pool.intern(owner_ref.as_ref()),
-        position,
         data: Data::Item(Box::new(Item {
             run_id: pool.intern_opt_ref(run_ref.as_deref()),
             node_id,
@@ -858,7 +755,6 @@ pub(super) fn item_rows_scoped(
     db: &Connection,
     sql: &str,
     args: &[SqlValue],
-    inline: bool,
     pool: &mut Pool,
     gate: Option<&ItemGate<'_>>,
 ) -> rusqlite::Result<Vec<Row>> {
@@ -868,12 +764,10 @@ pub(super) fn item_rows_scoped(
     let stepped = timed.map(|_| Instant::now());
     let mut out = Vec::new();
     let mut rows = stmt.query(params_from_iter(args.iter()))?;
-    let mut pos = 0usize;
     while let Some(row) = rows.next()? {
-        if let Some(decoded) = decode_item_row(row, inline, pos, pool, gate)? {
+        if let Some(decoded) = decode_item_row(row, pool, gate)? {
             out.push(decoded);
         }
-        pos += 1;
     }
     if let (Some(prepare), Some(stepped)) = (timed, stepped) {
         source::timing::query(sql, prepare, stepped, Instant::now(), out.len());
@@ -887,7 +781,7 @@ pub(super) fn item_rows(
     args: &[SqlValue],
     pool: &mut Pool,
 ) -> rusqlite::Result<Vec<Row>> {
-    item_rows_scoped(db, sql, args, false, pool, None)
+    item_rows_scoped(db, sql, args, pool, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -929,228 +823,6 @@ pub(super) fn load_rows(
     pool: &mut Pool,
 ) -> Result<Vec<Row>, SourceError> {
     load_rows_scoped(db, path, index, sql, args, pool, None, false)
-}
-
-/// Single-pass owner position tracking for `subagents` and `turn_items`
-/// during a full read (`owners.is_none()`), matching `WHERE thread_id=?`
-/// encounter order when proved, else falling back to per-owner queries.
-/// For inline `turn_items` on an ascending `BINARY` `thread_id` index, scans
-/// the tiny covering index for `rowid -> per-owner position` and then scans
-/// the table sequentially in `rowid` leaf order to avoid random table probes.
-#[allow(clippy::too_many_arguments)]
-fn owner_positions_from_index(
-    db: &Connection,
-    path: &Path,
-    index: usize,
-    sql: &str,
-    inline: bool,
-    pool: &mut Pool,
-    active: Option<&HashSet<String>>,
-    gate: Option<&ItemGate<'_>>,
-) -> Result<(Vec<Row>, usize), SourceError> {
-    let table = format!("orchestration_v2_projection_{}", TABLES[index]);
-    let order = classify(
-        db,
-        &table,
-        " (thread_id=?)",
-        owner_query(index, sql),
-        vec![SqlValue::Text(String::new())],
-    );
-    let mut cover_sql: Option<String> = None;
-    let (scan_sql, grouped) = match order {
-        Some(EncounterOrder::ThreadIndex(idx)) if index_first_col_asc_binary(db, &idx) => {
-            if index == 7 && inline {
-                let cover = format!(
-                    "SELECT rowid,thread_id FROM {table} INDEXED BY {idx} ORDER BY thread_id"
-                );
-                let cover_expected = [format!("SCAN {table} USING COVERING INDEX {idx}")];
-                let table_expected = [format!("SCAN {table}")];
-                if eqp_lines(db, &cover, &[]).as_deref() == Some(&cover_expected)
-                    && eqp_lines(db, sql, &[]).as_deref() == Some(&table_expected)
-                {
-                    cover_sql = Some(cover);
-                }
-            }
-            let candidate = format!("{sql} INDEXED BY {idx} ORDER BY thread_id");
-            let expected = [format!("SCAN {table} USING INDEX {idx}")];
-            if eqp_lines(db, &candidate, &[]).as_deref() == Some(&expected) {
-                (Some(candidate), true)
-            } else {
-                (None, false)
-            }
-        }
-        Some(EncounterOrder::Rowid) => {
-            let expected = [format!("SCAN {table}")];
-            if eqp_lines(db, sql, &[]).as_deref() == Some(&expected) {
-                (Some(sql.to_string()), false)
-            } else {
-                (None, false)
-            }
-        }
-        _ => (None, false),
-    };
-    if let Some(cover_sql) = cover_sql {
-        let two_pass: rusqlite::Result<Option<Vec<Row>>> = (|| {
-            use rusqlite::types::ValueRef;
-            let mut pos_map: HashMap<i64, u32, std::hash::BuildHasherDefault<RowidHasher>> =
-                HashMap::default();
-            let mut cover_ok = true;
-            {
-                let timed = source::timing::on().then(Instant::now);
-                let mut stmt = db.prepare_cached(&cover_sql)?;
-                let stepped = timed.map(|_| Instant::now());
-                let mut prev_owner: Option<Vec<u8>> = None;
-                let mut cur_pos: u32 = 0;
-                let mut n = 0usize;
-                let mut rows = stmt.query([])?;
-                while let Some(row) = rows.next()? {
-                    let ValueRef::Integer(id) = row.get_ref(0)? else {
-                        cover_ok = false;
-                        break;
-                    };
-                    let ValueRef::Text(owner) = row.get_ref(1)? else {
-                        cover_ok = false;
-                        break;
-                    };
-                    if std::str::from_utf8(owner).is_err() {
-                        cover_ok = false;
-                        break;
-                    }
-                    if prev_owner.as_deref() == Some(owner) {
-                        let Some(next) = cur_pos.checked_add(1) else {
-                            cover_ok = false;
-                            break;
-                        };
-                        cur_pos = next;
-                    } else {
-                        cur_pos = 0;
-                        match &mut prev_owner {
-                            Some(buf) => {
-                                buf.clear();
-                                buf.extend_from_slice(owner);
-                            }
-                            None => prev_owner = Some(owner.to_vec()),
-                        }
-                    }
-                    if pos_map.insert(id, cur_pos).is_some() {
-                        cover_ok = false;
-                        break;
-                    }
-                    n += 1;
-                }
-                if let (Some(prepare), Some(stepped)) = (timed, stepped) {
-                    source::timing::query(&cover_sql, prepare, stepped, Instant::now(), n);
-                }
-            }
-            if !cover_ok {
-                return Ok(None);
-            }
-            let timed = source::timing::on().then(Instant::now);
-            let mut stmt = db.prepare_cached(sql)?;
-            let stepped = timed.map(|_| Instant::now());
-            let mut out = Vec::new();
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let id: i64 = row.get(0)?;
-                let Some(&pos) = pos_map.get(&id) else {
-                    cover_ok = false;
-                    break;
-                };
-                if let Some(decoded) = decode_item_row(row, true, pos as usize, pool, gate)? {
-                    out.push(decoded);
-                }
-            }
-            if let (Some(prepare), Some(stepped)) = (timed, stepped) {
-                source::timing::query(sql, prepare, stepped, Instant::now(), out.len());
-            }
-            Ok(cover_ok.then_some(out))
-        })();
-        if let Some(out) = two_pass.map_err(|e| sql_error(path, e))? {
-            let count = out.len();
-            return Ok((out, count));
-        }
-    }
-    if let Some(scan_sql) = scan_sql {
-        let res: rusqlite::Result<Vec<Row>> = (|| {
-            let timed = source::timing::on().then(Instant::now);
-            let mut stmt = db.prepare_cached(&scan_sql)?;
-            let stepped = timed.map(|_| Instant::now());
-            let mut out = Vec::new();
-            let mut prev_owner: Option<String> = None;
-            let mut cur_pos: usize = 0;
-            let mut positions: HashMap<String, usize> = HashMap::new();
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let owner_ref = sql_must_text(row, 1)?;
-                if index == 2 && active.is_some_and(|set| !set.contains(owner_ref.as_ref())) {
-                    continue;
-                }
-                let pos = if grouped {
-                    if prev_owner.as_deref() == Some(owner_ref.as_ref()) {
-                        cur_pos += 1;
-                        cur_pos
-                    } else {
-                        cur_pos = 0;
-                        prev_owner = Some(owner_ref.as_ref().to_owned());
-                        0
-                    }
-                } else if let Some(next) = positions.get_mut(owner_ref.as_ref()) {
-                    let p = *next;
-                    *next += 1;
-                    p
-                } else {
-                    positions.insert(owner_ref.as_ref().to_owned(), 1);
-                    0
-                };
-                if index == 7 {
-                    if let Some(decoded) = decode_item_row(row, inline, pos, pool, gate)? {
-                        out.push(decoded);
-                    }
-                } else {
-                    let id: i64 = row.get(0)?;
-                    let payload = sql_payload(row, 2)?;
-                    out.push(Row {
-                        id,
-                        owner: pool.intern(owner_ref.as_ref()),
-                        data: Data::Subagent(Box::new(SubagentPayload::from_value(payload, pool))),
-                        position: pos,
-                    });
-                }
-            }
-            if let (Some(prepare), Some(stepped)) = (timed, stepped) {
-                source::timing::query(&scan_sql, prepare, stepped, Instant::now(), out.len());
-            }
-            Ok(out)
-        })();
-        let out = res.map_err(|e| error(path, e))?;
-        let count = out.len();
-        return Ok((out, count));
-    }
-    // Fallback for unusual schemas: per-owner queries in SQLite encounter order.
-    let ids = distinct_owners(db, TABLES[index]).map_err(|e| error(path, e))?;
-    let mut count = ids.len();
-    let owner_sql = owner_query(index, sql);
-    let mut decoded = Vec::new();
-    for id in ids {
-        if index == 2 && active.is_some_and(|set| !set.contains(&id)) {
-            continue;
-        }
-        let batch = if index == 7 {
-            item_rows_scoped(db, &owner_sql, &[SqlValue::Text(id)], inline, pool, gate)
-                .map_err(|e| error(path, e))?
-        } else {
-            load_rows_scoped(db, path, index, &owner_sql, &[SqlValue::Text(id)], pool, active, false)?
-        };
-        decoded.extend(batch);
-    }
-    count += decoded.len();
-    let mut positions = BTreeMap::<Arc<str>, usize>::new();
-    for row in &mut decoded {
-        let next = positions.entry(Arc::clone(&row.owner)).or_default();
-        row.position = *next;
-        *next += 1;
-    }
-    Ok((decoded, count))
 }
 
 /// By-rowid payload keys (and text when `!lean`).
@@ -1242,7 +914,6 @@ pub(super) fn read_pending_scoped(
     owners: Option<&BTreeSet<String>>,
     pool: &mut Pool,
     lean: bool,
-    inline_ok: bool,
     now: Option<f64>,
     idx_and_items: Option<(&Select, &BTreeMap<i64, Row>)>,
 ) -> Result<Pending, SourceError> {
@@ -1258,18 +929,10 @@ pub(super) fn read_pending_scoped(
         for index in 0..8 {
             let base = if index == 6 {
                 req_sql.as_str()
-            } else if index == 7 && inline_ok {
-                ""
             } else {
                 q[index].1.as_str()
             };
-            let item_inline_base;
-            let sql = if index == 7 && inline_ok {
-                item_inline_base = item_inline_query();
-                owner_query(index, &item_inline_base)
-            } else {
-                owner_query(index, base)
-            };
+            let sql = owner_query(index, base);
             let mut decoded = Vec::new();
             if index == 7 {
                 let gate = idx_and_items.map(|(idx, items)| ItemGate {
@@ -1285,7 +948,6 @@ pub(super) fn read_pending_scoped(
                         db,
                         &sql,
                         &[SqlValue::Text(owner.clone())],
-                        inline_ok,
                         pool,
                         gate.as_ref(),
                     )
@@ -1304,12 +966,6 @@ pub(super) fn read_pending_scoped(
                         None,
                         lean,
                     )?);
-                }
-                let mut positions = BTreeMap::<Arc<str>, usize>::new();
-                for row in &mut decoded {
-                    let next = positions.entry(Arc::clone(&row.owner)).or_default();
-                    row.position = *next;
-                    *next += 1;
                 }
                 if idx_and_items.is_some() && index <= 2 {
                     for row in &decoded {
@@ -1362,18 +1018,9 @@ pub(super) fn read_pending_scoped(
         // an event on the destination thread.
         tables[1] = run_rows(db, &q[1].1, &[], pool, None).map_err(|e| error(path, e))?;
         count += tables[1].len();
-        let (subs, sub_count) = owner_positions_from_index(
-            db,
-            path,
-            2,
-            &q[2].1,
-            false,
-            pool,
-            Some(&active_owners),
-            None,
-        )?;
-        tables[2] = subs;
-        count += sub_count;
+        tables[2] = payload_rows(db, 2, &q[2].1, &[], pool, Some(&active_owners))
+            .map_err(|e| error(path, e))?;
+        count += tables[2].len();
         // Step 2: provider_threads, provider_turns, nodes, open requests.
         tables[3] = payload_rows(db, 3, &q[3].1, &[], pool, Some(&active_owners))
             .map_err(|e| error(path, e))?;
@@ -1415,12 +1062,6 @@ pub(super) fn read_pending_scoped(
                     .map_err(|e| error(path, e))?,
             );
         }
-        let mut req_pos = BTreeMap::<Arc<str>, usize>::new();
-        for row in &mut req_decoded {
-            let next = req_pos.entry(Arc::clone(&row.owner)).or_default();
-            row.position = *next;
-            *next += 1;
-        }
         count += req_decoded.len();
         tables[6] = req_decoded;
         // Step 3: turn_items inline scan, early-filtered against the fresh eligibility gate.
@@ -1439,23 +1080,9 @@ pub(super) fn read_pending_scoped(
             extra_runs: empty_set.clone(),
             existing_items: None,
         });
-        let item_sql = if inline_ok {
-            item_inline_query()
-        } else {
-            q[7].1.clone()
-        };
-        let (items, item_count) = owner_positions_from_index(
-            db,
-            path,
-            7,
-            &item_sql,
-            inline_ok,
-            pool,
-            None,
-            gate.as_ref(),
-        )?;
-        tables[7] = items;
-        count += item_count;
+        tables[7] = item_rows_scoped(db, &q[7].1, &[], pool, gate.as_ref())
+            .map_err(|e| error(path, e))?;
+        count += tables[7].len();
     }
     let (projects, proj_count) = project_rows(db).map_err(|e| error(path, e))?;
     count += proj_count;

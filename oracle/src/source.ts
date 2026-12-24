@@ -232,7 +232,9 @@ export class Source {
       all(`SELECT ${projection(FIELDS[table])} AS payload FROM ${PREFIX}${table} ${clause}`, ...args)
         .map((r) => JSON.parse(r.payload))
 
-    const threads = payloads("threads", "WHERE deleted_at IS NULL AND archived_at IS NULL")
+    // Every list whose order reaches the screen says its whole order, down to the row id. SQLite
+    // promises none otherwise: a new index in T3's schema would change it, ties and caps included.
+    const threads = payloads("threads", "WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY rowid")
     const ids: string[] = threads.map((t) => t.id)
     if (!ids.length) return { agents: [], at: now, path: this.path }
     const marks = ids.map(() => "?").join(",")
@@ -241,7 +243,7 @@ export class Source {
     for (const run of payloads("runs", where + " ORDER BY ordinal DESC", ids)) {
       if (!latest.has(run.threadId)) latest.set(run.threadId, run)
     }
-    const subs = payloads("subagents", where, ids)
+    const subs = payloads("subagents", where + " ORDER BY rowid", ids)
     const providers = new Map(payloads("provider_threads", where, ids).map((p) => [p.id, p]))
     // One turn per provider conversation, not one per app thread: native
     // subagents may share an app thread while having their own token counters.
@@ -261,7 +263,7 @@ export class Source {
     const asked = all(`SELECT name FROM pragma_table_info('${PREFIX}runtime_requests')`).some((r) => r.name === "created_at")
     const requests = all(`SELECT thread_id,node_id,kind,status,${asked ? "created_at" : "NULL AS created_at"}
         FROM ${PREFIX}runtime_requests ${where}
-        AND resolved_at IS NULL AND status IN ('pending','open','waiting','requested')`, ...ids)
+        AND resolved_at IS NULL AND status IN ('pending','open','waiting','requested') ORDER BY rowid`, ...ids)
 
     const runIds = [...new Set([...latest.values()].map((r) => r.id).concat(subs.map((s) => s.runId)).filter(Boolean))]
     const runMarks = runIds.map(() => "?").join(",") || "NULL"
@@ -281,12 +283,12 @@ export class Source {
     const items = all(`SELECT ${itemFields}
       FROM ${PREFIX}turn_items WHERE (run_id IN (${runMarks}) OR (run_id IS NULL AND thread_id IN (${runlessMarks})))
         AND type IN (${[...TOOLISH, "reasoning", "assistant_message"].map((t) => `'${t}'`).join(",")})
-      ORDER BY updated_at DESC, ordinal DESC LIMIT 3000`, ...runIds, ...runless) as Item[]
+      ORDER BY updated_at DESC, ordinal DESC, rowid LIMIT 3000`, ...runIds, ...runless) as Item[]
 
     const since = new Date(now - MAX_WINDOW_MS).toISOString()
     const events = all(`SELECT ${itemFields}
       FROM ${PREFIX}turn_items ${where} AND updated_at >= ? AND type NOT IN ('checkpoint','todo_list')
-      ORDER BY updated_at DESC LIMIT 8000`, ...ids, since)
+      ORDER BY updated_at DESC, rowid LIMIT 8000`, ...ids, since)
     const history = all(`SELECT provider_thread_id,thread_id,started_at,completed_at,
         json_extract(payload_json,'$.tokenUsage.usedTokens') AS used,
         json_extract(payload_json,'$.tokenUsage.maxTokens') AS max,
@@ -294,11 +296,11 @@ export class Source {
       FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY provider_thread_id ORDER BY ordinal DESC) AS rank
         FROM ${PREFIX}provider_turns ${where}) WHERE rank <= 160`, ...ids)
     const spans = all(`SELECT thread_id,requested_at,completed_at,json_extract(payload_json,'$.startedAt') AS started_at
-      FROM ${PREFIX}runs ${where} AND (completed_at IS NULL OR completed_at >= ?)`, ...ids, since)
+      FROM ${PREFIX}runs ${where} AND (completed_at IS NULL OR completed_at >= ?) ORDER BY rowid`, ...ids, since)
     const plans = all(`SELECT thread_id,run_id,node_id,provider_thread_id,updated_at,
         json_extract(payload_json,'$.steps') AS steps
       FROM ${PREFIX}turn_items WHERE type='todo_list' AND run_id IN (${runMarks})
-      ORDER BY updated_at DESC`, ...runIds)
+      ORDER BY updated_at DESC, rowid`, ...runIds)
 
     const agents = buildAgents(threads, latest, subs, providers, turns, nodes, projects, requests, items, environmentId(this.path))
     decorate(agents, { subs, nodes, events, history, spans, plans, now })
