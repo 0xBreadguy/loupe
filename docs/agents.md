@@ -37,10 +37,18 @@ mean, how a failure shows up, and what the numbers can and can't support.
 | Does T3 Code send telemetry, and do the opt-outs work? | `loupe --telemetry-check --json` | JSON |
 
 Recap and Tools cover the last full week. Add `--this-week`, `--month` or
-`--this-month` for another period, and add `--by-project` with `--json` to
-include a per-project breakdown. `--trace` without an `ID` picks the latest
-task. An `ID` is a run id, a thread id, or the end of a thread id as the Tools
-report prints it.
+`--this-month` for another calendar period, `--json --from TIME [--to TIME]`
+for a custom half-open `[from, to)` range, and `--by-project` with `--json`
+(for calendar or custom ranges) to include a per-project breakdown. `--from`
+and `--to` require RFC 3339 timestamps with an explicit timezone offset (`Z` or
+`±HH:MM`, such as `2026-12-15T14:00:00-08:00`); naive timestamps and date-only
+strings are rejected with exit 2. When `--to` is omitted it defaults to now;
+when `--to` is in the future, the effective end clamps to now with
+`so_far: true`. Custom ranges span at most 366 local days, require `--json`,
+cannot be combined with `--this-week`, `--month`, `--this-month`, or card size
+flags, and never fall back to another period when empty (they exit 0 with empty
+JSON). `--trace` without an `ID` picks the latest task. An `ID` is a run id, a
+thread id, or the end of a thread id as the Tools report prints it.
 
 Loupe reads `~/.t3/userdata/statev2.sqlite` unless `T3CODE_HOME` names another
 folder or `--db PATH` names the file. `--telemetry-check` reads T3's data
@@ -107,23 +115,23 @@ Adding a field doesn't change it, so read the fields you need by name and
 ignore new ones. Check `schema` before you rely on a field. [Features](features.md)
 explains what each number counts.
 
-- **Recap** (`--recap --json`): `period`, `from` and `to` (local dates),
-  `so_far` (true for a period still running), and hours as decimal agent
-  hours. Two agents at work for an hour are two agent hours. A day outside
-  T3's records is `null`, not zero. With `--by-project`, adds a trailing
-  `by_project` array (omitted without the flag; `[]` when empty) where each
-  entry carries `project_id`, `title`, `hours`, `split`, `runs`, `threads`,
-  `tasks`, `models`, `lines_added`, `lines_removed`, `file_changes`,
-  `runs_changing_files`, `handed`, `asks`, `tokens`, `compactions`,
-  `turns_past_90`, `tool_calls`, `closed_together`, `commands` and
-  `commands_failed` (omitting `by_day`, `by_hour`, `findings` and PR counts,
-  which stay global at top level).
+- **Recap** (`--recap --json`): `period` (`week`, `month` or `custom`), `from`
+  and `to` (inclusive local dates), `so_far` (true for a period still running),
+  and hours as decimal agent hours. Two agents at work for an hour are two
+  agent hours. A day outside T3's records is `null`, not zero. With
+  `--by-project`, adds a trailing `by_project` array (omitted without the flag;
+  `[]` when empty) where each entry carries `project_id`, `title`, `hours`,
+  `split`, `runs`, `threads`, `tasks`, `models`, `lines_added`,
+  `lines_removed`, `file_changes`, `runs_changing_files`, `handed`, `asks`,
+  `tokens`, `compactions`, `turns_past_90`, `tool_calls`, `closed_together`,
+  `commands` and `commands_failed` (omitting `by_day`, `by_hour`, `findings`
+  and PR counts, which stay global at top level).
 - **Tools** (`--tools --json`): the same period fields, then counts, and
   durations in milliseconds (`ms`, `busy_ms`). `commands.exits` breaks
   failures down by exit code where the provider recorded one. With
-  `--by-project`, adds a trailing `by_project` array (omitted without the
-  flag; `[]` when empty) where each entry carries `project_id`, `title`,
-  `calls`, `ms`, `busy_ms`, `failed`, `open`, `closed_together`, `threads`,
+  `--by-project`, adds a trailing `by_project` array (omitted without the flag;
+  `[]` when empty) where each entry carries `project_id`, `title`, `calls`,
+  `ms`, `busy_ms`, `failed`, `open`, `closed_together`, `threads`,
   `without_run`, `commands`, `kinds` and `providers` (omitting `programs`,
   `tools`, `lengths` and `longest`).
 - **Project buckets (`--by-project`)**: entries are ordered deterministically
@@ -137,6 +145,28 @@ explains what each number counts.
   `project_id` (and missing thread rows) group into the `project_id: null`
   bucket; in Tools, a native subagent whose own thread row is missing falls
   back to its parent thread's project.
+- **Custom `--from`/`--to` ranges** (Recap and Tools): add a `window` object
+  with the exact local RFC 3339 bounds (`from`, exclusive `to`, effective
+  `until` = `min(to, now)`, `recorded_from` = `max(from, first_record)` or
+  `null` when no record exists before `until`, and `bounds: "[)"`). Calendar
+  weeks and months omit `window`. Custom ranges compose with `--by-project`. On
+  custom ranges, `days_recorded` clips each day to `[from, until)` so a window
+  before `first_record` on the same day reports `0`; Recap emits `null` in
+  `by_hour` for hours outside `[from, until)`, averages partial hours over
+  their covered duration, and sets `typical_day` to `null` on sub-day windows.
+  - *Recap boundary attribution:* agent hours, `split`, `asks.hours`, `by_day`,
+    `by_hour`, `most_at_once`, and model hours are clipped to `[from, until)`.
+    `tasks`, `asks.count`, `handed`, and `tokens` are attributed by timestamp
+    inside `[from, until)` (`requested_at`, ask start, handoff start, turn
+    `completed_at`). Run-level counters (`runs`, `threads`, `projects`,
+    `tool_calls`, `closed_together`, `commands`, `commands_failed`,
+    `compactions`, `lines_added`, `lines_removed`, `file_changes`,
+    `runs_changing_files`) count every run overlapping `[from, until)`.
+  - *Tools boundary attribution:* a call belongs to the window if its
+    `startedAt` is in `[from, until)`, with its full duration counted in that
+    window. `closed_together` is classified across the full overlapping run on
+    each thread before filtering calls to `[from, until)`, so pairs straddling
+    a window boundary are not misreported as long calls.
 - **Trace** (`--trace --json`): one task. Times such as `requested`, `ended`,
   `now` and each span's `start` and `end` are Unix times in milliseconds.
   `ended` is `null` while the task runs. `split` gives the task's time in

@@ -580,7 +580,11 @@ fn closed_words(n: u32) -> String {
 fn longest_block(pen: &mut Pen, tools: &Tools, x: i32, y: i32, w: i32, n: usize, with_server: bool) -> i32 {
     let (name_w, len_end, prov_x, when_x, failed_x, thread_end) = if with_server { (34, 45, 47, 63, 79, 119) } else { (18, 27, 28, 43, 57, 79) };
     let rows: Vec<&Long> = tools.longest.iter().take(n).collect();
-    let word = if tools.period == recap::Span::Month { "month" } else { "week" };
+    let word = match tools.period {
+        recap::Span::Week => "week",
+        recap::Span::Month => "month",
+        recap::Span::Custom => "period",
+    };
     if rows.is_empty() {
         pen.section(x, y, w, "LONGEST CALLS", "");
         pen.c.text(x + 2, y + 1, "No call has a known length.", pen.p.dim);

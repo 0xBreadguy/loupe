@@ -116,8 +116,8 @@ pub fn which_of(span: Span, so_far: bool) -> Which {
     match (span, so_far) {
         (Span::Month, true) => Which::ThisMonth,
         (Span::Month, false) => Which::LastMonth,
-        (Span::Week, true) => Which::ThisWeek,
-        (Span::Week, false) => Which::LastWeek,
+        (Span::Week | Span::Custom, true) => Which::ThisWeek,
+        (Span::Week | Span::Custom, false) => Which::LastWeek,
     }
 }
 
