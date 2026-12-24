@@ -8,7 +8,7 @@
 //!
 //! Status-read dependency audit (before designing a narrower database reader):
 //! - Counts and selection: Agent.status + requests (model::running/needs_you).
-//! - Stable newest ordering: Agent.started and snapshot encounter order.
+//! - Deterministic newest ordering: Agent.started DESC (missing last), then Agent.id ASC.
 //! - Shown fields: title, status, context.used_tokens/max_tokens, model,
 //!   provider_id (or run.provider), now.kind/tool.
 //! - Failure count: every attributed Event.failed/t inside the ten-minute window.
@@ -43,6 +43,19 @@ const RECHECK_MS: f64 = 30_000.0;
 /// The widget's polling period; `--interval` is not part of the status contract.
 pub const INTERVAL: Duration = Duration::from_secs(2);
 
+/// Product-defined ordering for status cards (`--status`, macOS menu bar, Windows tray):
+/// newest `started` first (missing or unparseable timestamps last), with equal start times
+/// broken deterministically by `id` ASC.
+pub fn cmp_agents(a: &Agent, b: &Agent) -> Ordering {
+    match (model::ms(a.started.as_deref()), model::ms(b.started.as_deref())) {
+        (Some(a_ms), Some(b_ms)) => b_ms.partial_cmp(&a_ms).unwrap_or(Ordering::Equal),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+    .then_with(|| a.id.cmp(&b.id))
+}
+
 /// The status object as one line of JSON, without a trailing newline.
 pub fn status(snap: &Snapshot, now: f64) -> String {
     let mut waiting: Vec<&Agent> = snap.agents.iter().map(|a| &**a).filter(|a| model::needs_you(a)).collect();
@@ -53,14 +66,8 @@ pub fn status(snap: &Snapshot, now: f64) -> String {
         .flat_map(|a| a.events.iter())
         .filter(|e| e.failed && e.t >= now - FAILED_WINDOW_MS)
         .count();
-    // JavaScript's sort is stable and compares `ms(started) ?? 0` newest first.
-    let newest = |a: &&Agent, b: &&Agent| {
-        started(b)
-            .partial_cmp(&started(a))
-            .unwrap_or(Ordering::Equal)
-    };
-    waiting.sort_by(newest);
-    live.sort_by(newest);
+    waiting.sort_by(|a, b| cmp_agents(a, b));
+    live.sort_by(|a, b| cmp_agents(a, b));
     let shown: Vec<&Agent> = waiting.iter().chain(live.iter()).take(8).copied().collect();
 
     let mut out = String::with_capacity(96 + shown.len() * 96);
@@ -167,10 +174,6 @@ fn tilde(path: &Path) -> String {
         }
         _ => raw.into_owned(),
     }
-}
-
-fn started(a: &Agent) -> f64 {
-    model::ms(a.started.as_deref()).unwrap_or(0.0)
 }
 
 /// `typeof used === "number" && typeof max === "number" && max > 0`
@@ -711,6 +714,86 @@ mod tests {
         assert_eq!(value["agents"][0]["state"], "waiting");
         assert_eq!(value["agents"][1]["id"], "thread-2\nline");
         assert_eq!(value["agents"][1]["state"], "running");
+    }
+
+    #[test]
+    fn equal_and_missing_start_times_tie_break_by_id_across_permutations() {
+        let same = "2026-11-14T12:00:00.000Z";
+        let make = |id: &str, status: &str, started: Option<&str>| {
+            std::sync::Arc::new(Agent {
+                id: id.into(),
+                kind: "thread".into(),
+                title: id.into(),
+                status: status.into(),
+                started: started.map(str::to_owned),
+                ..Default::default()
+            })
+        };
+        let mut agents = vec![
+            make("run-09", "running", Some(same)),
+            make("run-02", "running", Some(same)),
+            make("run-07", "running", Some(same)),
+            make("run-01", "running", Some(same)),
+            make("run-05", "running", Some(same)),
+            make("run-08", "running", Some(same)),
+            make("run-03", "running", Some(same)),
+            make("run-06", "running", Some(same)),
+            make("run-04", "running", Some(same)),
+            make("run-10", "running", None),
+            make("run-00", "running", None),
+        ];
+        let expected_ids: Vec<&str> = vec![
+            "run-01", "run-02", "run-03", "run-04", "run-05", "run-06", "run-07", "run-08",
+        ];
+
+        let forward: serde_json::Value = serde_json::from_str(&status(
+            &Snapshot { agents: agents.clone(), ..Default::default() },
+            0.0,
+        ))
+        .unwrap();
+        agents.reverse();
+        let reversed: serde_json::Value = serde_json::from_str(&status(
+            &Snapshot { agents: agents.clone(), ..Default::default() },
+            0.0,
+        ))
+        .unwrap();
+        agents.rotate_left(4);
+        let rotated: serde_json::Value = serde_json::from_str(&status(
+            &Snapshot { agents, ..Default::default() },
+            0.0,
+        ))
+        .unwrap();
+
+        assert_eq!(forward, reversed);
+        assert_eq!(forward, rotated);
+        assert_eq!(forward["running"], 11);
+        let shown: Vec<&str> = forward["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(shown, expected_ids);
+
+        // Missing start times sort after known start times, ordered by id ASC.
+        let missing_only = Snapshot {
+            agents: vec![
+                make("z-miss", "running", None),
+                make("a-miss", "running", None),
+                make("m-bad", "running", Some("not-a-date")),
+                make("known", "running", Some(same)),
+            ],
+            ..Default::default()
+        };
+        let parsed: serde_json::Value =
+            serde_json::from_str(&status(&missing_only, 0.0)).unwrap();
+        let ids: Vec<&str> = parsed["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["known", "a-miss", "m-bad", "z-miss"]);
     }
 
     fn temp_path(name: &str) -> PathBuf {

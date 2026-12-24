@@ -74,16 +74,15 @@ The line the Omarchy bar widget reads. From the demo, cut to one agent:
 | `running` | Agents with a run in progress, queued and starting ones included. |
 | `waiting` | Agents that need the person. |
 | `failed` | Failures recorded across all agents in the last ten minutes. |
-| `agents` | At most eight: the ones waiting first, then the running ones, newest first in each group. |
+| `agents` | At most eight: the ones waiting first, then the running ones, newest started first in each group (then by `id`). |
 | `openAsks` | Recorded questions, secret cards and link cards still open, across every agent. |
 | `estimatedAsks` | Questions to the person estimated from agent replies since the person last wrote, counted once per thread. |
 | `error` | Only when the database can't be read: a short reason. Every count is 0 then. |
 
-Within a group, agents that started at the same moment are listed in the order
-T3 added their threads, and then the subagents without a thread of their own,
-in the order T3 added those. `failed` counts only failures among the 8,000 most
-recently updated items of the last three hours. When that limit falls among
-items updated at the same moment, the ones T3 added first are kept.
+Within each group, agents with equal or missing start times are ordered by `id`
+(agents with a start time come before those without one). `failed` counts only
+failures among the 8,000 most recently updated items of the last three hours;
+equal timestamps resolve consistently.
 
 Each agent in `agents`:
 

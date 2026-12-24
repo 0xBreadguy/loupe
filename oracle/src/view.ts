@@ -694,8 +694,18 @@ function kpis(c: Canvas, y: number, W: number, big: boolean, face: Face, st: Vie
       while (shown < parts.length && running.length * 2 + width(shown + 1) <= w) shown++
       parts.length = shown
       const words = width(shown)
+      const active = [...running].sort((a, b) => {
+        const sa = ms(a.started)
+        const sb = ms(b.started)
+        if (sa !== sb) {
+          if (sa === null) return 1
+          if (sb === null) return -1
+          return sa - sb
+        }
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+      })
       let col = 0
-      for (const a of running) {
+      for (const a of active) {
         if (col + 2 > w - words) break
         const s = statusOf(a, now, p, paces.get(a.id), st.calm)
         c.set(x + col, yy, s.glyph, s.color)

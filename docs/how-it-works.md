@@ -78,15 +78,15 @@ writes to it, and it makes no network connections.
 - **Order and limits:** T3 records every tool call, thought and message as an
   item. What each agent is doing, and its tool counts, come from the 3,000 most
   recently updated items of the agents' latest runs, or of their threads if
-  they have no run. Lanes, calls per minute and failed calls come from the
-  8,000 most recently updated items of the last three hours. Among items
-  updated at the same moment, the 8,000 take the ones T3 added to its database
-  first. The 3,000 first take the ones furthest along in their conversation, by
-  T3's own numbering, and then the ones added first. An agent's plan is the
-  most recently updated todo list with steps in its latest run, or the first
-  added if two tie. Loupe reads agents in the order T3 added their threads, and
-  then the subagents without a thread of their own, in the order T3 added
-  those. The marks in the ACTIVE tile keep that order.
+  they have no run, using T3's conversation ordinal to break equal timestamps
+  first. Lanes, calls per minute and failed calls come from the 8,000 most
+  recently updated items of the last three hours. An agent's plan is the most
+  recently updated todo list with steps in its latest run. Equal timestamps in
+  those queries resolve consistently. Visible lists follow product order rather
+  than storage order: the ACTIVE tile draws running agents from oldest started
+  to newest (then by id), and `--status`, the bar widget, the macOS menu bar
+  and the Windows tray list agents waiting on you first, then running ones,
+  newest started first (then by id), capped at eight.
 - **Staying current without rereading everything:** by default, every two seconds it asks
   SQLite whether T3 has written anything. If it has, it reads the new entries
   in T3's event log to learn which threads changed, and rereads only those. From

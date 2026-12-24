@@ -126,7 +126,7 @@ test("every spinner shows the same frame of one 100 ms beat", () => {
 
 test("quiet, queued and waiting agents hold still; failures have their own shape", () => {
   const snap = demo(EPOCH) // the cycle start: a queued agent, two quiet ones and one waiting on you
-  const { st, c } = settled(snap, 200, 80, EPOCH)
+  const { st, c } = settled(snap, 210, 80, EPOCH)
   const { frame, cells } = frameAt(c, st, snap, EPOCH + 100)
   const lines = cells.text.split("\n")
   const row = (title: string) => lines[frame.hits.find((x) => x.id === byTitle(snap, title).id && x.area === "list")!.y]
@@ -134,7 +134,7 @@ test("quiet, queued and waiting agents hold still; failures have their own shape
   assert.match(row("Write migration tests"), /◌ Write migration tests/)
   const s = spinner(EPOCH + 100)
   const tiles = lines.slice(1, lines.findIndex((l) => /^ (LIMITS|AGENTS) /.test(l))) // the top row ends where a section starts
-  assert.ok(tiles.join("\n").includes(`${s} ${s} ${s} ${s} ${s} ◔ ◌ ◌ 1 stalled`), "the ACTIVE tile matches the rows")
+  assert.ok(tiles.join("\n").includes(`${s} ${s} ${s} ◌ ${s} ${s} ${s} ◌ ${s} ◔ 1 stalled`), "the ACTIVE tile matches the rows")
   const lane = lines[frame.hits.find((x) => x.id === byTitle(snap, "Write migration tests").id && x.area === "list")!.y + 1]
   assert.match(lane, /×/, "a failed call is a ×")
 })
