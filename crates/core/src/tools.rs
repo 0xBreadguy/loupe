@@ -10,12 +10,12 @@
 use crate::{
     fanout, program,
     projects::{self, ProjectKey, ProjectLookup, ProjectMode},
-    recap::{self, DAYS, DEMO_SCHEMA, HOUR, Local, Period, Span, iso, local_date, ms},
+    recap::{self, DAYS, DEMO_SCHEMA, HOUR, Local, Period, Span, Window, coverage_days, iso, local_date, ms, period_window},
     skim, source::SourceError, terminal,
 };
 use rusqlite::{Connection, Row as SqlRow, Statement, params, types::ValueRef};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{collections::{BTreeMap, HashMap}, path::Path, time::Duration};
 
 const P: &str = "orchestration_v2_projection_";
 pub const MIN_FOR_RATE: u32 = 20;
@@ -44,6 +44,8 @@ pub struct Tools {
     pub from: String,
     pub to: String,
     pub so_far: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<Window>,
     pub days: u32,
     pub days_elapsed: u32,
     pub days_recorded: u32,
@@ -299,8 +301,25 @@ const LINES: &[(&str, &[&str], Option<&str>)] = &[
 #[derive(Debug, Default)]
 pub struct Facts {
     calls: Vec<Call>,
+    /// Ended calls `(thread, start, end)` from overlapping runs/children whose `start` fell
+    /// outside `[from, until)`, kept so `closed_together` sees boundary-straddling pairs before
+    /// only in-window `calls` are reported.
+    outside_ended: Vec<(String, f64, f64)>,
     first_record: Option<f64>,
     projects: Option<ProjectLookup>,
+}
+
+#[derive(Debug, Default)]
+struct ScopeCalls {
+    calls: Vec<Call>,
+    outside_ended: Vec<(String, f64, f64)>,
+}
+
+impl ScopeCalls {
+    fn extend_into(self, facts: &mut Facts) {
+        facts.calls.extend(self.calls);
+        facts.outside_ended.extend(self.outside_ended);
+    }
 }
 
 #[derive(Debug)]
@@ -678,7 +697,9 @@ fn read(db: &Connection, period: &Period, skim: Option<skim::Mode>, projects: Pr
     while let Some(r) = rows.next()? {
         let (run, thread): (String, String) = (r.get(0)?, r.get(1)?);
         let provider = r.get::<_, Option<String>>(2)?.unwrap_or_default();
-        read_calls(&mut calls, &mut facts.calls, &thread, Some(&run), &provider, &from, &to)?;
+        let mut scope_calls = ScopeCalls::default();
+        read_calls(&mut calls, &mut scope_calls, &thread, Some(&run), &provider, &from, &to)?;
+        scope_calls.extend_into(&mut facts);
     }
 
     let mut children = db.prepare(&sql.children)?;
@@ -687,7 +708,9 @@ fn read(db: &Connection, period: &Period, skim: Option<skim::Mode>, projects: Pr
     while let Some(r) = rows.next()? {
         let thread: String = r.get(0)?;
         let provider = r.get::<_, Option<String>>(1)?.unwrap_or_default();
-        read_calls(&mut calls, &mut facts.calls, &thread, None, &provider, &from, &to)?;
+        let mut scope_calls = ScopeCalls::default();
+        read_calls(&mut calls, &mut scope_calls, &thread, None, &provider, &from, &to)?;
+        scope_calls.extend_into(&mut facts);
     }
 
     facts.first_record = first_record(db, &sql.first_record)?;
@@ -721,14 +744,19 @@ fn instants(from: &str, to: &str) -> rusqlite::Result<(f64, f64)> {
 
 fn start_in_bounds(start: f64, (lo, hi): (f64, f64)) -> bool { lo <= start && start < hi }
 
-fn read_calls(q: &mut Statement<'_>, calls: &mut Vec<Call>, thread: &str, run: Option<&str>, provider: &str, from: &str, to: &str) -> rusqlite::Result<usize> {
+fn read_calls(q: &mut Statement<'_>, out: &mut ScopeCalls, thread: &str, run: Option<&str>, provider: &str, from: &str, to: &str) -> rusqlite::Result<usize> {
     let provider = provider_label(provider);
     let (lo, hi) = instants(from, to)?;
     let mut rows = q.query(params![run.unwrap_or(thread)])?;
     let mut read = 0;
     while let Some(r) = rows.next()? {
         read += 1;
-        if let Some(call) = decode_sqlite(r, thread, run, &provider, (lo, hi))? { calls.push(call); }
+        let Some(start) = stamp(r.get_ref(2)?) else { continue };
+        if start_in_bounds(start, (lo, hi)) {
+            if let Some(call) = decode_sqlite(r, thread, run, &provider, (lo, hi))? { out.calls.push(call); }
+        } else if let Some(end) = stamp(r.get_ref(3)?).filter(|&end| end >= start) {
+            out.outside_ended.push((thread.to_owned(), start, end));
+        }
     }
     Ok(read)
 }
@@ -749,22 +777,26 @@ fn decode_sqlite(r: &SqlRow<'_>, thread: &str, run: Option<&str>, provider: &str
     }))
 }
 
-type ReadCalls = fn(&mut Statement<'_>, &mut Vec<Call>, &str, Option<&str>, &str, &str, &str) -> rusqlite::Result<usize>;
+type ReadCalls = fn(&mut Statement<'_>, &mut ScopeCalls, &str, Option<&str>, &str, &str, &str) -> rusqlite::Result<usize>;
 
 fn call_reader(skim: Option<skim::Mode>) -> ReadCalls {
     if skim.is_some() { read_skim_calls } else { read_calls }
 }
 
-// `read_calls` for the skim's query: the same Call from t3_call's five fields.
-fn read_skim_calls(q: &mut Statement<'_>, calls: &mut Vec<Call>, thread: &str, run: Option<&str>, provider: &str, from: &str, to: &str) -> rusqlite::Result<usize> {
+// `read_calls` for the skim's query: reads every call of the overlapping scope so
+// `closed_together` sees boundary-straddling pairs before reporting only calls in `[lo, hi)`.
+fn read_skim_calls(q: &mut Statement<'_>, out: &mut ScopeCalls, thread: &str, run: Option<&str>, provider: &str, from: &str, to: &str) -> rusqlite::Result<usize> {
     let provider = provider_label(provider);
     let (lo, hi) = instants(from, to)?;
-    let mut rows = q.query(params![run.unwrap_or(thread), lo, hi])?;
+    let mut rows = q.query(params![run.unwrap_or(thread), f64::NEG_INFINITY, f64::INFINITY])?;
     let mut read = 0;
     while let Some(r) = rows.next()? {
         read += 1;
-        if let Some(call) = decode_skim(r, thread, run, &provider)?.filter(|call| start_in_bounds(call.start, (lo, hi))) {
-            calls.push(call);
+        let Some(call) = decode_skim(r, thread, run, &provider)? else { continue };
+        if start_in_bounds(call.start, (lo, hi)) {
+            out.calls.push(call);
+        } else if let Some(end) = call.end.filter(|&end| end >= call.start) {
+            out.outside_ended.push((call.thread, call.start, end));
         }
     }
     Ok(read)
@@ -942,7 +974,7 @@ struct CacheScope {
 }
 
 struct ScopeRead {
-    calls: Vec<Call>,
+    calls: ScopeCalls,
     entry: Option<Vec<u8>>,
     hit: bool,
     rows: LiveRows,
@@ -981,7 +1013,7 @@ impl CachedReader<'_> {
         }
         let child = source.run.is_none();
         let mut stmt = db.prepare_cached(if child { &self.sql.child_calls } else { &self.sql.run_calls })?;
-        let mut calls = Vec::new();
+        let mut calls = ScopeCalls::default();
         let read = call_reader(self.skim)(&mut stmt, &mut calls, &source.thread,
             source.run.as_deref(), &source.provider, self.from, self.to)?;
         let rows = if child { LiveRows { children: read, ..LiveRows::default() } }
@@ -1066,7 +1098,7 @@ fn read_with_cache(db: &Connection, path: &Path, period: &Period, skim: Option<s
         if let (Some(id), Some(entry)) = (scope.source.run.as_deref(), read.entry) {
             entries.push((id, entry));
         }
-        facts.calls.extend(read.calls);
+        read.calls.extend_into(&mut facts);
         stats.hits += usize::from(read.hit);
         stats.rows.add(read.rows);
     }
@@ -1096,7 +1128,7 @@ fn within_period(start: f64, period: &Period) -> bool {
 }
 
 fn read_cache_miss(db: &Connection, sql: &str, ordinal_column: usize, scope: &CallScope, period: &Period,
-                   skim: Option<skim::Mode>, known: &[&str]) -> rusqlite::Result<(Vec<Call>, Option<Vec<u8>>, usize)> {
+                   skim: Option<skim::Mode>, known: &[&str]) -> rusqlite::Result<(ScopeCalls, Option<Vec<u8>>, usize)> {
     let provider = provider_label(&scope.provider);
     let mut stmt = db.prepare_cached(sql)?;
     let bounds = (f64::NEG_INFINITY, f64::INFINITY);
@@ -1123,12 +1155,19 @@ fn read_cache_miss(db: &Connection, sql: &str, ordinal_column: usize, scope: &Ca
         }
     }
     let entry = run_entry::encode(decoded.iter().map(|(ordinal, named, call)| (*ordinal, *named, call)), skim, known);
-    let calls = decoded.into_iter().map(|(_, _, call)| call).filter(|c| within_period(c.start, period)).collect();
+    let mut calls = ScopeCalls::default();
+    for (_, _, call) in decoded {
+        if within_period(call.start, period) {
+            calls.calls.push(call);
+        } else if let Some(end) = call.end.filter(|&end| end >= call.start) {
+            calls.outside_ended.push((call.thread, call.start, end));
+        }
+    }
     Ok((calls, entry, read))
 }
 
 fn read_cache_hit(db: &Connection, sql: &str, rows: Vec<(i64, run_entry::Row)>, scope: &CallScope, period: &Period,
-                  skim: Option<skim::Mode>, known: &[&str], measure: bool) -> rusqlite::Result<(Vec<Call>, LiveRows)> {
+                  skim: Option<skim::Mode>, known: &[&str], measure: bool) -> rusqlite::Result<(ScopeCalls, LiveRows)> {
     let provider = provider_label(&scope.provider);
     let bounds = (f64::NEG_INFINITY, f64::INFINITY);
     let mut live = LiveRows::default();
@@ -1150,26 +1189,33 @@ fn read_cache_hit(db: &Connection, sql: &str, rows: Vec<(i64, run_entry::Row)>, 
 }
 
 fn merge_cached_rows(rows: Vec<(i64, run_entry::Row)>, scope: &CallScope, period: &Period, provider: &str, known: &[&str],
-                     mut read_named: impl FnMut(i64, u32) -> rusqlite::Result<Option<Call>>) -> rusqlite::Result<Vec<Call>> {
-    let mut calls = Vec::new();
+                     mut read_named: impl FnMut(i64, u32) -> rusqlite::Result<Option<Call>>) -> rusqlite::Result<ScopeCalls> {
+    let mut out = ScopeCalls::default();
     for (ordinal, entry) in rows {
         match entry {
             run_entry::Row::Named(slot) => {
-                if let Some(call) = read_named(ordinal, slot)?.filter(|call| within_period(call.start, period)) {
-                    calls.push(call);
+                if let Some(call) = read_named(ordinal, slot)? {
+                    if within_period(call.start, period) {
+                        out.calls.push(call);
+                    } else if let Some(end) = call.end.filter(|&end| end >= call.start) {
+                        out.outside_ended.push((call.thread, call.start, end));
+                    }
                 }
             }
-            run_entry::Row::Stored { kind, start, end, failed, exit, programs, name } if within_period(start, period) => {
-                let name = name.map(|index| known.get(usize::from(index)).map(|name| (*name).to_owned())
-                    .ok_or(rusqlite::Error::InvalidQuery)).transpose()?;
-                calls.push(Call { kind, name, server: None, label: program::label(&programs), programs,
-                    start, end: Some(end), failed, provider: provider.into(), thread: scope.thread.clone(),
-                    run: scope.run.clone(), exit });
+            run_entry::Row::Stored { kind, start, end, failed, exit, programs, name } => {
+                if within_period(start, period) {
+                    let name = name.map(|index| known.get(usize::from(index)).map(|name| (*name).to_owned())
+                        .ok_or(rusqlite::Error::InvalidQuery)).transpose()?;
+                    out.calls.push(Call { kind, name, server: None, label: program::label(&programs), programs,
+                        start, end: Some(end), failed, provider: provider.into(), thread: scope.thread.clone(),
+                        run: scope.run.clone(), exit });
+                } else if end >= start {
+                    out.outside_ended.push((scope.thread.clone(), start, end));
+                }
             }
-            run_entry::Row::Stored { .. } => {}
         }
     }
-    Ok(calls)
+    Ok(out)
 }
 
 fn configured_skim() -> Option<skim::Mode> {
@@ -1207,7 +1253,7 @@ struct CallReader<'a> {
 
 impl fanout::Reader for CallReader<'_> {
     type Scope = CallScope;
-    type Output = Vec<Call>;
+    type Output = ScopeCalls;
     type Prepared<'db> = (Statement<'db>, Statement<'db>);
 
     fn prepare<'db>(&self, db: &'db Connection, _pinned: bool) -> rusqlite::Result<Self::Prepared<'db>> {
@@ -1215,9 +1261,9 @@ impl fanout::Reader for CallReader<'_> {
         Ok((db.prepare(&self.sql.run_calls)?, db.prepare(&self.sql.child_calls)?))
     }
 
-    fn read(&self, (runs, children): &mut Self::Prepared<'_>, scope: &CallScope) -> rusqlite::Result<Vec<Call>> {
+    fn read(&self, (runs, children): &mut Self::Prepared<'_>, scope: &CallScope) -> rusqlite::Result<ScopeCalls> {
         let q = if scope.run.is_some() { runs } else { children };
-        let mut calls = Vec::new();
+        let mut calls = ScopeCalls::default();
         (self.read_calls)(q, &mut calls, &scope.thread, scope.run.as_deref(), &scope.provider, self.from, self.to)?;
         Ok(calls)
     }
@@ -1249,7 +1295,11 @@ fn read_parallel(db: Connection, path: &Path, period: &Period, workers: usize, s
             kind: "schema", path: path.to_owned(), detail: format!("could not start a Tools worker: {error}"),
         },
     })?;
-    Ok(Facts { calls: batches.into_iter().flatten().collect(), first_record, projects })
+    let mut facts = Facts { calls: Vec::new(), outside_ended: Vec::new(), first_record, projects };
+    for batch in batches {
+        batch.extend_into(&mut facts);
+    }
+    Ok(facts)
 }
 
 // ── The report ──────────────────────────────────────────────────────────────
@@ -1336,12 +1386,12 @@ fn busy(mut spans: Vec<(f64, f64)>) -> f64 {
 
 fn when(local: Local, stamp: f64, span: Span) -> String {
     let seconds = (stamp / 1000.).floor() as i64;
-    let (calendar, day, hour, minute) = if let Some(t) = local(seconds) {
-        (format!("{:04}-{:02}-{:02}T00:00:00.000Z", t.year, t.month0 + 1, t.day), t.day, t.hour, t.minute)
+    let (calendar, year, month, day, hour, minute) = if let Some(t) = local(seconds) {
+        (format!("{:04}-{:02}-{:02}T00:00:00.000Z", t.year, t.month0 + 1, t.day), t.year, t.month0 + 1, t.day, t.hour, t.minute)
     } else {
         let text = iso(stamp);
         let n = |r: std::ops::Range<usize>| text[r].parse::<i32>().unwrap_or(0);
-        (iso((stamp / (24. * HOUR)).floor() * 24. * HOUR), n(8..10), n(11..13), n(14..16))
+        (iso((stamp / (24. * HOUR)).floor() * 24. * HOUR), n(0..4), n(5..7), n(8..10), n(11..13), n(14..16))
     };
     // Epoch day zero is Thursday. Use the local calendar date, even in a non-UTC zone.
     let epoch_day = (ms(&calendar).unwrap_or(0.) / (24. * HOUR)) as i64;
@@ -1349,6 +1399,7 @@ fn when(local: Local, stamp: f64, span: Span) -> String {
     match span {
         Span::Week => format!("{weekday} {hour:02}:{minute:02}"),
         Span::Month => format!("{weekday} {day}, {hour:02}:{minute:02}"),
+        Span::Custom => format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}"),
     }
 }
 
@@ -1373,7 +1424,13 @@ struct CallSummary {
 /// Shared call aggregation engine used for both the global Tools report and each per-project
 /// bucket. Global passes `include_detail = true`; per-project passes `include_detail = false`
 /// to keep payloads lean while preserving identical summary math.
-fn summarize_calls(calls: &[&Call], period: &Period, local: Local, include_detail: bool) -> CallSummary {
+fn summarize_calls(
+    calls: &[&Call],
+    outside_ended: &[(String, f64, f64)],
+    period: &Period,
+    local: Local,
+    include_detail: bool,
+) -> CallSummary {
     let mut out = CallSummary {
         calls: 0,
         ms: 0.,
@@ -1397,25 +1454,32 @@ fn summarize_calls(calls: &[&Call], period: &Period, local: Local, include_detai
     let mut providers = BTreeMap::new();
     let mut threads: BTreeMap<&str, Vec<_>> = BTreeMap::new();
     let mut ended = vec![];
-    let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (i, call) in calls.iter().enumerate() {
-        if call.length().is_some() { groups.entry(&call.thread).or_default().push(i); }
+    // Classify `closed_together` across all ended calls of every overlapping run/child on each
+    // thread (including calls whose `start` fell outside `[from, until)`), so boundary-
+    // straddling closed-together pairs don't turn a lone in-window call into a phantom long call.
+    let mut end_groups: HashMap<(&str, u64), (f64, f64, u32)> = HashMap::new();
+    fn record_end<'a>(end_groups: &mut HashMap<(&'a str, u64), (f64, f64, u32)>, thread: &'a str, start: f64, end: f64) {
+        let entry = end_groups.entry((thread, end.to_bits())).or_insert((f64::INFINITY, f64::NEG_INFINITY, 0));
+        entry.0 = entry.0.min(start);
+        entry.1 = entry.1.max(start);
+        entry.2 += 1;
     }
-    let mut closed = vec![false; calls.len()];
-    for indices in groups.values_mut() {
-        indices.sort_by(|&a, &b| calls[a].end.unwrap().total_cmp(&calls[b].end.unwrap()));
-        let mut first = 0;
-        while first < indices.len() {
-            let mut last = first + 1;
-            let end = calls[indices[first]].end.unwrap();
-            while last < indices.len() && calls[indices[last]].end.unwrap() == end { last += 1; }
-            let starts = &indices[first..last];
-            let min = starts.iter().map(|&i| calls[i].start).fold(f64::INFINITY, f64::min);
-            let max = starts.iter().map(|&i| calls[i].start).fold(f64::NEG_INFINITY, f64::max);
-            if starts.len() >= 2 && max - min > 1000. { for &i in starts { closed[i] = true; } }
-            first = last;
+    for &call in calls {
+        if call.length().is_some() {
+            record_end(&mut end_groups, &call.thread, call.start, call.end.unwrap());
         }
     }
+    for (thread, start, end) in outside_ended {
+        if end >= start {
+            record_end(&mut end_groups, thread, *start, *end);
+        }
+    }
+    let closed: Vec<bool> = calls.iter().map(|&call| {
+        call.length().is_some()
+            && end_groups
+                .get(&(call.thread.as_str(), call.end.unwrap().to_bits()))
+                .is_some_and(|&(min, max, count)| count >= 2 && max - min > 1000.)
+    }).collect();
     for (i, &call) in calls.iter().enumerate() {
         let closed = closed[i];
         let length = if closed { None } else { call.length() };
@@ -1495,13 +1559,9 @@ fn summarize_calls(calls: &[&Call], period: &Period, local: Local, include_detai
 }
 
 pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Tools {
-    let hi = period.until();
-    let days_elapsed = period.days.windows(2).filter(|d| d[0] < hi).count() as u32;
-    let days_recorded = facts.first_record.map_or(0, |first| {
-        period.days.windows(2).filter(|d| d[0] < hi && d[1] > first).count() as u32
-    });
+    let (days_elapsed, days_recorded, _) = coverage_days(period, facts.first_record);
     let all_calls: Vec<&Call> = facts.calls.iter().collect();
-    let global = summarize_calls(&all_calls, period, local, true);
+    let global = summarize_calls(&all_calls, &facts.outside_ended, period, local, true);
     let by_project = facts.projects.as_ref().map(|lookup| {
         let mut partitions: BTreeMap<ProjectKey, Vec<&Call>> = BTreeMap::new();
         for call in &facts.calls {
@@ -1510,7 +1570,7 @@ pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Tools {
         partitions
             .into_iter()
             .map(|(key, calls)| {
-                let summary = summarize_calls(&calls, period, local, false);
+                let summary = summarize_calls(&calls, &facts.outside_ended, period, local, false);
                 let title = lookup.title_for(&key);
                 ProjectTools {
                     project_id: key.0,
@@ -1532,7 +1592,8 @@ pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Tools {
     });
     Tools {
         period: period.span, from: local_date(local, period.start()), to: local_date(local, period.last_day()),
-        so_far: period.so_far, days: period.len() as u32, days_elapsed, days_recorded,
+        so_far: period.so_far, window: period_window(period, facts.first_record, local),
+        days: period.len() as u32, days_elapsed, days_recorded,
         calls: global.calls, ms: global.ms, busy_ms: global.busy_ms, failed: global.failed,
         open: global.open, closed_together: global.closed_together, threads: global.threads,
         without_run: global.without_run, commands: global.commands, kinds: global.kinds,
@@ -1635,6 +1696,13 @@ fn demo_fill(db: &Connection, period: &Period) -> rusqlite::Result<()> {
     let mut threads = db.prepare(&format!("INSERT INTO {P}threads(thread_id,payload_json) VALUES(?1,?2)"))?;
     let mut runs = db.prepare(&format!("INSERT INTO {P}runs(run_id,thread_id,ordinal,payload_json,requested_at) VALUES(?1,?2,1,?3,?4)"))?;
     let mut items = db.prepare(&format!("INSERT INTO {P}turn_items(item_id,thread_id,run_id,type,status,ordinal,payload_json) VALUES(?1,?2,?3,?4,?5,?6,?7)"))?;
+    // For custom periods, fill surrounding calendar days (up to `now`) before `read_with`
+    // slices to `[period.start(), period.until())`, so sub-day slices get realistic calls.
+    let fill_until = if period.is_custom() {
+        period.days[period.len()].min(period.now)
+    } else {
+        period.until()
+    };
     let mut item_no = 0;
     for day in 0..period.len() {
         let morning = period.days[day] + 7.5 * HOUR;
@@ -1661,7 +1729,7 @@ fn demo_fill(db: &Connection, period: &Period) -> rusqlite::Result<()> {
             let thread = thread_id(seed);
             let run = (!native).then(|| format!("r{seed}"));
             let first = morning + lane as f64 * 60_000.;
-            if first >= period.until() {
+            if first >= fill_until {
                 break;
             }
             let created = iso(first);
@@ -1675,7 +1743,7 @@ fn demo_fill(db: &Connection, period: &Period) -> rusqlite::Result<()> {
                 let slot = index / LANES;
                 // Pairs share a start on each thread, with fixed spacing even for a partial day.
                 let start = first + (slot / 2) as f64 / count.div_ceil(LANES * 2) as f64 * 12.5 * HOUR;
-                if start >= period.until() {
+                if start >= fill_until {
                     break;
                 }
                 let seed = (day * 2000 + index) as u64 * 8;
@@ -1764,7 +1832,7 @@ fn demo_fill(db: &Connection, period: &Period) -> rusqlite::Result<()> {
                         else { usual };
                     1000. * (low + spread * (high - low))
                 };
-                let end = (!(day == 0 && index < 2) && start + length.floor() <= period.until()).then(|| iso(start + length.floor()));
+                let end = (!(day == 0 && index < 2) && start + length.floor() <= fill_until).then(|| iso(start + length.floor()));
                 let failure_rate = match label {
                     Some("rg" | "grep") => 1. / 9.,
                     Some("diff") => 0.30,
@@ -1806,12 +1874,12 @@ fn demo_fill(db: &Connection, period: &Period) -> rusqlite::Result<()> {
             }
         }
     }
-    let first = period.start() + 8. * HOUR;
-    if first + 4. * 60_000. < period.until() {
+    let first = period.days[0] + 8. * HOUR;
+    if first + 4. * 60_000. < fill_until {
         let thread = thread_id((PER_DAY.len() * LANES * 5) as u64);
         threads.execute(params![thread, json!({"projectId":"p1", "providerInstanceId":"grok", "createdAt":iso(first), "updatedAt":iso(first + HOUR)}).to_string()])?;
         runs.execute(params!["closed-run", thread, json!({"providerInstanceId":"grok"}).to_string(), iso(first)])?;
-        let end = (first + HOUR <= period.until()).then(|| iso(first + HOUR));
+        let end = (first + HOUR <= fill_until).then(|| iso(first + HOUR));
         let status = if end.is_some() { "completed" } else { "running" };
         for i in 0..5 {
             items.execute(params![format!("closed-{i}"), thread, "closed-run", "command_execution", status, i,
@@ -2226,7 +2294,7 @@ mod tests {
             files.with_store(&source, |store| {
                 let all = call_sql(FULL, "run_id=?1", " ORDER BY ordinal, rowid", ", ordinal");
                 let (source_calls, bytes, _) = read_cache_miss(&source, &all, 3, &scope, &period, FULL, &known).unwrap();
-                let mut source_calls: Vec<_> = source_calls.into_iter().map(Some).collect();
+                let mut source_calls: Vec<_> = source_calls.calls.into_iter().map(Some).collect();
                 let bytes = bytes.unwrap();
                 for len in 0..bytes.len() { assert!(run_entry::decode(&bytes[..len], FULL, &known).is_none()); }
                 assert!(run_entry::decode(&bytes, FULL, KNOWN_TOOLS).is_none());
@@ -2241,7 +2309,7 @@ mod tests {
                     Ok(source_calls[(ordinal - 1) as usize].take())
                 }).unwrap();
                 assert_eq!(read, [2, 3, 4]);
-                let actual = summarize(&Facts { calls: merged, first_record: Some(period.start() + HOUR), projects: None }, &period, &utc);
+                let actual = summarize(&Facts { calls: merged.calls, outside_ended: merged.outside_ended, first_record: Some(period.start() + HOUR), projects: None }, &period, &utc);
                 check_equal(&files.direct(&period, FULL), &actual);
             });
             assert_absent(&fs::read(&files.store).unwrap(), &["Read", "unlisted-tool", "read", "secret-server", RUN, THREAD]);
@@ -3648,5 +3716,191 @@ mod tests {
         assert_eq!(entries[0].project_id.as_deref(), Some("p1"));
         assert_eq!(entries[0].title.as_deref(), Some("Alpha Renamed"));
         assert_eq!(entries[0].calls, 2);
+    }
+
+    #[test]
+    fn closed_together_straddling_custom_window_boundary_avoids_phantom_duration() {
+        // Reproduce the sub-day boundary bug: a run open across [14:00, 16:00) has two calls
+        // closed together at 16:00 — one started before the window (13:05) and one inside
+        // (14:05). Without whole-run classification, the 14:05 call looks like a 115-minute call.
+        let from = recap::parse_rfc3339("2026-12-15T14:00:00Z").unwrap();
+        let to = recap::parse_rfc3339("2026-12-15T16:00:00Z").unwrap();
+        let now = recap::parse_rfc3339("2026-12-15T18:00:00Z").unwrap();
+        let period = Period::between(now, recap::Range { from, to: Some(to) }, &utc).unwrap();
+
+        let db = fixture();
+        db.execute_batch(&format!("ALTER TABLE {P}runs ADD COLUMN status TEXT;")).unwrap();
+        thread(&db, "t1", "grok", from - 2. * HOUR, to + HOUR, false);
+        db.execute(
+            &format!("INSERT INTO {P}runs(run_id,thread_id,ordinal,payload_json,requested_at,completed_at,status) VALUES(?1,?2,1,?3,?4,?5,'completed')"),
+            params!["r1", "t1", json!({"providerInstanceId":"grok","status":"completed"}).to_string(), iso(from - HOUR), iso(to)],
+        ).unwrap();
+        // Straddling pair at the left boundary: 13:05->16:00 (outside) and 14:05->16:00 (inside).
+        item(&db, 1, ("t1", Some("r1")), "command_execution", "completed",
+            json!({"startedAt": iso(from - 55. * 60_000.), "completedAt": iso(to), "input": "cargo test -p x", "exitCode": 0}));
+        item(&db, 2, ("t1", Some("r1")), "command_execution", "completed",
+            json!({"startedAt": iso(from + 5. * 60_000.), "completedAt": iso(to), "input": "cargo test -p x", "exitCode": 0}));
+        // Genuine 2-second call inside the window.
+        item(&db, 3, ("t1", Some("r1")), "command_execution", "completed",
+            json!({"startedAt": iso(from + 10. * 60_000.), "completedAt": iso(from + 10. * 60_000. + 2000.), "input": "rg -n foo | head", "exitCode": 0}));
+        // Mirror straddling pair at the right boundary on thread t2: 15:50->16:30 (inside) and 16:05->16:30 (outside).
+        thread(&db, "t2", "grok", from - HOUR, to + HOUR, false);
+        db.execute(
+            &format!("INSERT INTO {P}runs(run_id,thread_id,ordinal,payload_json,requested_at,completed_at,status) VALUES(?1,?2,1,?3,?4,?5,'completed')"),
+            params!["r2", "t2", json!({"providerInstanceId":"grok","status":"completed"}).to_string(), iso(from + HOUR), iso(to + 30. * 60_000.)],
+        ).unwrap();
+        item(&db, 4, ("t2", Some("r2")), "command_execution", "completed",
+            json!({"startedAt": iso(to - 10. * 60_000.), "completedAt": iso(to + 30. * 60_000.), "input": "cargo test -p x", "exitCode": 0}));
+        item(&db, 5, ("t2", Some("r2")), "command_execution", "completed",
+            json!({"startedAt": iso(to + 5. * 60_000.), "completedAt": iso(to + 30. * 60_000.), "input": "cargo test -p x", "exitCode": 0}));
+
+        let dir = Scratch::new();
+        let path = dir.0.join("straddle.sqlite");
+        db.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+        let check = |r: &Tools, label: &str| {
+            assert_eq!(r.period, Span::Custom, "{label}");
+            assert_eq!((r.calls, r.closed_together, r.open), (3, 2, 0), "{label}: {r:?}");
+            assert_eq!((r.ms, r.busy_ms), (2000., 2000.), "{label}: phantom duration leaked");
+            assert_eq!(r.longest.len(), 1, "{label}");
+            assert_eq!(r.longest[0].ms, 2000., "{label}");
+            assert_eq!(r.longest[0].when, "2026-12-15 14:10", "{label}");
+        };
+        for mode in [None, Some(skim::Mode::Full), Some(skim::Mode::Early), Some(skim::Mode::Head)] {
+            let r = summarize(&read_with(&db, Path::new("test"), &period, mode).unwrap(), &period, &utc);
+            check(&r, &format!("in-mem {mode:?}"));
+            for workers in [1, 4] {
+                let r = report_with(&path, &period, workers, mode);
+                check(&r, &format!("file {mode:?} w={workers}"));
+            }
+        }
+        // Cache miss and warm cache hit must produce the exact same result.
+        let store = dir.0.join("cache/insights.sqlite3");
+        for _ in 0..200 {
+            if probe_cache(&recap::open(&path).unwrap(), &path, Some(&store)).is_some() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        for pass in ["miss", "hit"] {
+            let (facts, stats) = load_file(&path, &period, true, Some(&store), false, ProjectMode::Global).unwrap();
+            let r = summarize(&facts, &period, &utc);
+            check(&r, &format!("cache {pass}"));
+            if pass == "hit" && cfg!(any(target_os = "linux", windows)) {
+                assert!(stats.is_some_and(|s| s.hits == 2), "expected 2 cache hits");
+            }
+        }
+    }
+
+    #[test]
+    fn custom_tools_window_coverage_demo_and_calendar_parity() {
+        let pst = |s: i64| Some(crate::platform::LocalTime {
+            year: recap::iso((s - 8 * 3600) as f64 * 1000.)[0..4].parse().unwrap(),
+            month0: recap::iso((s - 8 * 3600) as f64 * 1000.)[5..7].parse::<i32>().unwrap() - 1,
+            day: recap::iso((s - 8 * 3600) as f64 * 1000.)[8..10].parse().unwrap(),
+            hour: recap::iso((s - 8 * 3600) as f64 * 1000.)[11..13].parse().unwrap(),
+            minute: recap::iso((s - 8 * 3600) as f64 * 1000.)[14..16].parse().unwrap(),
+            second: recap::iso((s - 8 * 3600) as f64 * 1000.)[17..19].parse().unwrap(),
+        });
+        let now = recap::parse_rfc3339("2026-12-15T20:00:00-08:00").unwrap();
+        // Sub-day window strictly before first_record on the same day reports days_recorded: 0.
+        let early = Period::between(
+            now,
+            recap::Range {
+                from: recap::parse_rfc3339("2026-12-15T08:00:00-08:00").unwrap(),
+                to: Some(recap::parse_rfc3339("2026-12-15T09:00:00-08:00").unwrap()),
+            },
+            &pst,
+        ).unwrap();
+        let r = summarize(
+            &Facts { first_record: Some(recap::parse_rfc3339("2026-12-15T10:00:00-08:00").unwrap()), ..Facts::default() },
+            &early,
+            &pst,
+        );
+        assert_eq!((r.days, r.days_elapsed, r.days_recorded), (1, 1, 0));
+        assert_eq!(r.window.as_ref().unwrap().recorded_from, None);
+        assert_eq!(r.window.as_ref().unwrap().bounds, "[)");
+
+        // Custom demo works cleanly on both 2-hour slices and 14-day ranges.
+        let slice = Period::between(
+            now,
+            recap::Range {
+                from: recap::parse_rfc3339("2026-12-15T14:00:00-08:00").unwrap(),
+                to: Some(recap::parse_rfc3339("2026-12-15T16:00:00-08:00").unwrap()),
+            },
+            &pst,
+        ).unwrap();
+        let d_slice = demo(&slice, &pst).unwrap();
+        assert_eq!((d_slice.period, d_slice.days), (Span::Custom, 1));
+        assert!(d_slice.calls > 0 && d_slice.window.is_some());
+
+        let fortnight = Period::between(
+            now,
+            recap::Range {
+                from: recap::parse_rfc3339("2026-12-01T00:00:00-08:00").unwrap(),
+                to: Some(recap::parse_rfc3339("2026-12-15T00:00:00-08:00").unwrap()),
+            },
+            &pst,
+        ).unwrap();
+        let d_14d = demo(&fortnight, &pst).unwrap();
+        assert_eq!((d_14d.period, d_14d.days), (Span::Custom, 14));
+        assert!(d_14d.calls > 0);
+
+        // Calendar Tools JSON omits `"window"`.
+        let cal = demo(&Period::new(now, Which::LastWeek, &utc), &utc).unwrap();
+        assert_eq!(cal.window, None);
+        assert!(!printed_json(&cal).unwrap().contains("\"window\""));
+
+        // Custom range composes cleanly with ProjectMode::ByProject on both demo and synthetic DBs
+        // (including boundary-straddling closed_together calls inside per-project buckets).
+        let d_proj = demo_with(&slice, &pst, ProjectMode::ByProject).unwrap();
+        assert_eq!(d_proj.period, Span::Custom);
+        assert!(d_proj.window.is_some());
+        let d_buckets = d_proj.by_project.as_ref().unwrap();
+        assert!(!d_buckets.is_empty());
+        assert_eq!(d_buckets.iter().map(|b| b.calls).sum::<u32>(), d_proj.calls);
+
+        let from = recap::parse_rfc3339("2026-12-15T14:00:00-08:00").unwrap();
+        let to = recap::parse_rfc3339("2026-12-15T16:00:00-08:00").unwrap();
+        let db = fixture();
+        db.execute_batch(
+            "CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace_root TEXT NOT NULL, deleted_at TEXT);
+             INSERT INTO projection_projects VALUES('p1', 'Alpha', '/never/p1', NULL);
+             INSERT INTO projection_projects VALUES('p2', 'Beta', '/never/p2', NULL);",
+        ).unwrap();
+        db.execute(
+            &format!("INSERT INTO {P}threads(thread_id,payload_json) VALUES('t1',?1)"),
+            params![json!({"projectId":"p1","providerInstanceId":"grok","createdAt":iso(from - 2. * HOUR),"updatedAt":iso(to)}).to_string()],
+        ).unwrap();
+        db.execute(
+            &format!("INSERT INTO {P}threads(thread_id,payload_json) VALUES('t2',?1)"),
+            params![json!({"projectId":"p2","providerInstanceId":"codex","createdAt":iso(from - 2. * HOUR),"updatedAt":iso(to)}).to_string()],
+        ).unwrap();
+        run(&db, "r1", "t1", "grok", from - HOUR, Some(to));
+        run(&db, "r2", "t2", "codex", from, Some(to));
+        // Straddling closed_together pair in p1: 13:05->16:00 (outside) and 14:05->16:00 (inside).
+        item(&db, 1, ("t1", Some("r1")), "command_execution", "completed",
+            json!({"startedAt": iso(from - 55. * 60_000.), "completedAt": iso(to), "input": "cargo test -p x", "exitCode": 0}));
+        item(&db, 2, ("t1", Some("r1")), "command_execution", "completed",
+            json!({"startedAt": iso(from + 5. * 60_000.), "completedAt": iso(to), "input": "cargo test -p x", "exitCode": 0}));
+        // Genuine 3s call in p2.
+        item(&db, 3, ("t2", Some("r2")), "command_execution", "completed",
+            json!({"startedAt": iso(from + 10. * 60_000.), "completedAt": iso(from + 10. * 60_000. + 3000.), "input": "rg -n foo | head", "exitCode": 0}));
+
+        let got = summarize(&read_with_projects(&db, Path::new("fixture"), &slice, skim::choice(None), ProjectMode::ByProject).unwrap(), &slice, &pst);
+        assert_eq!((got.period, got.calls, got.closed_together, got.ms), (Span::Custom, 2, 1, 3000.));
+        assert!(got.window.is_some());
+        let buckets = got.by_project.as_ref().unwrap();
+        assert_eq!(buckets.len(), 2);
+        assert_eq!((buckets[0].project_id.as_deref(), buckets[0].title.as_deref(), buckets[0].calls, buckets[0].closed_together, buckets[0].ms), (Some("p1"), Some("Alpha"), 1, 1, 0.));
+        assert_eq!((buckets[1].project_id.as_deref(), buckets[1].title.as_deref(), buckets[1].calls, buckets[1].closed_together, buckets[1].ms), (Some("p2"), Some("Beta"), 1, 0, 3000.));
+        // Empty custom window with --by-project emits `by_project: []`.
+        let empty_slice = Period::between(
+            now,
+            recap::Range {
+                from: recap::parse_rfc3339("2026-12-15T12:00:00-08:00").unwrap(),
+                to: Some(recap::parse_rfc3339("2026-12-15T13:00:00-08:00").unwrap()),
+            },
+            &pst,
+        ).unwrap();
+        let empty_got = summarize(&read_with_projects(&db, Path::new("fixture"), &empty_slice, skim::choice(None), ProjectMode::ByProject).unwrap(), &empty_slice, &pst);
+        assert_eq!((empty_got.calls, empty_got.by_project.as_deref()), (0, Some(&[][..])));
     }
 }

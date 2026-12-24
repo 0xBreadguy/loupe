@@ -66,6 +66,118 @@ pub fn ms(text: &str) -> Option<f64> {
     Some(secs as f64 * 1000. + (frac * 1000.).round())
 }
 
+/// Strict zero-dependency RFC 3339 parser for CLI timestamps (`--from` / `--to`).
+///
+/// Requires `YYYY-MM-DD(T|t)HH:MM:SS(.frac)?(Z|z|[+-]HH:MM)` with a valid Gregorian calendar
+/// date, valid clock fields (`00..=23`, `00..=59`, `00..=59`), and an explicit timezone offset
+/// (`Z`/`z` or `±HH:MM` with `00..=23` and `00..=59`). Rejects naive timestamps, date-only
+/// strings, trailing/leading whitespace, and malformed offsets. Optional fractional seconds
+/// are truncated to integer milliseconds.
+pub fn parse_rfc3339(text: &str) -> Option<f64> {
+    let b = text.as_bytes();
+    if b.len() < 20 {
+        return None;
+    }
+    if b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let digits = |range: std::ops::Range<usize>| -> Option<i64> {
+        let slice = b.get(range)?;
+        if slice.is_empty() || !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let mut val = 0i64;
+        for &ch in slice {
+            val = val * 10 + i64::from(ch - b'0');
+        }
+        Some(val)
+    };
+    let year = digits(0..4)?;
+    let month = digits(5..7)?;
+    let day = digits(8..10)?;
+    let hour = digits(11..13)?;
+    let minute = digits(14..16)?;
+    let second = digits(17..19)?;
+    if !(1..=12).contains(&month) || !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+    let mut pos = 19usize;
+    let mut millis = 0i64;
+    if b.get(pos) == Some(&b'.') {
+        pos += 1;
+        let frac_start = pos;
+        let mut scale = 100i64;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            if scale > 0 {
+                millis += i64::from(b[pos] - b'0') * scale;
+                scale /= 10;
+            }
+            pos += 1;
+        }
+        if pos == frac_start {
+            return None;
+        }
+    }
+    let tz = b.get(pos..)?;
+    let offset_secs = match tz {
+        [b'Z' | b'z'] => 0i64,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2]
+            if h1.is_ascii_digit() && h2.is_ascii_digit() && m1.is_ascii_digit() && m2.is_ascii_digit() =>
+        {
+            let oh = i64::from(h1 - b'0') * 10 + i64::from(h2 - b'0');
+            let om = i64::from(m1 - b'0') * 10 + i64::from(m2 - b'0');
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let mag = oh * 3600 + om * 60;
+            if *sign == b'-' { -mag } else { mag }
+        }
+        _ => return None,
+    };
+    let epoch_secs = days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - offset_secs;
+    Some((epoch_secs * 1000 + millis) as f64)
+}
+
+/// Format epoch milliseconds as an RFC 3339 timestamp in the reader's local zone with
+/// millisecond precision (e.g. `2026-12-15T14:00:00.000-08:00`, or `...Z` in UTC).
+pub fn local_rfc3339(local: Local, stamp: f64) -> String {
+    let millis = stamp.floor() as i64;
+    let (secs, milli) = (millis.div_euclid(1000), millis.rem_euclid(1000));
+    if let Some(t) = local(secs) {
+        let local_secs = days_from_civil(i64::from(t.year), i64::from(t.month0) + 1, i64::from(t.day)) * 86400
+            + i64::from(t.hour) * 3600
+            + i64::from(t.minute) * 60
+            + i64::from(t.second);
+        let offset = local_secs - secs;
+        if offset == 0 {
+            return format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{milli:03}Z",
+                t.year, t.month0 + 1, t.day, t.hour, t.minute, t.second
+            );
+        }
+        if offset % 60 == 0 && offset.abs() < 24 * 3600 {
+            let sign = if offset >= 0 { '+' } else { '-' };
+            let abs_min = offset.abs() / 60;
+            let (oh, om) = (abs_min / 60, abs_min % 60);
+            return format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{milli:03}{sign}{oh:02}:{om:02}",
+                t.year, t.month0 + 1, t.day, t.hour, t.minute, t.second
+            );
+        }
+    }
+    iso(stamp)
+}
+
 /// Epoch milliseconds to the form T3 writes, so a bound compares as text with its columns.
 pub fn iso(stamp: f64) -> String {
     let millis = stamp.floor() as i64;
@@ -148,28 +260,81 @@ impl Which {
     }
 }
 
-/// How long a period is: a week, Monday to Sunday, or a calendar month.
+/// Maximum local calendar days a custom `[from, to)` range may span.
+pub const MAX_CUSTOM_DAYS: usize = 366;
+
+/// An explicit half-open custom time range `[from, to)` in epoch milliseconds.
+/// When `to` is `None`, the end defaults to `now`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Range {
+    pub from: f64,
+    pub to: Option<f64>,
+}
+
+/// Which period a report asks for: one of the four calendar periods, or an explicit custom range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PeriodSpec {
+    Calendar(Which),
+    Between(Range),
+}
+
+/// How long a period is: a week (Monday to Sunday), a calendar month, or a custom range.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Span {
     #[default]
     Week,
     Month,
+    Custom,
 }
 
-/// A week or a month in the reader's zone: the boundaries of its days in epoch ms, one more
-/// than it has days, from its first midnight to the midnight after its last day.
+/// Exact effective bounds of a custom report window, formatted as RFC 3339 in the reader's
+/// local time zone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct Window {
+    pub from: String,
+    pub to: String,
+    pub until: String,
+    pub recorded_from: Option<String>,
+    pub bounds: String,
+}
+
+/// A week, a month, or a custom `[from, to)` window in the reader's zone. `days` holds the
+/// local midnight boundaries of the local days spanned, one more than `len()`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Period {
     pub days: Vec<f64>,
     /// Each day as the stretches of it that fall in one hour on the clock, in order: from,
-    /// to, the hour, and how long that hour lasted on the clock that day. Twenty-four of an
-    /// hour each, except on a day a clock changes: an hour the clock is set back to comes
-    /// twice and lasts two, and one it is set forward over is short or missing.
+    /// to, the hour, and how long that hour lasted on the clock that day (or inside `[from,
+    /// until)` for a custom period). Twenty-four of an hour each, except on a day a clock
+    /// changes or a custom boundary clips the day.
     hours: Vec<Vec<(f64, f64, usize, f64)>>,
+    from: f64,
+    to: f64,
     pub span: Span,
     pub so_far: bool,
     pub now: f64,
+}
+
+fn day_hour_spans(local: Local, day_start: f64, day_end: f64, clip: Option<(f64, f64)>) -> Vec<(f64, f64, usize, f64)> {
+    let (mut from, end) = ((day_start / 1000.) as i64, (day_end / 1000.) as i64);
+    let mut spans: Vec<(f64, f64, usize, f64)> = vec![];
+    while from < end {
+        // To the end of the hour the clock shows. Clocks change on the hour.
+        let clock = at(local, from);
+        let to = (from + 3600 - i64::from(clock.minute * 60 + clock.second)).min(end);
+        let (a, b) = match clip {
+            Some((lo, hi)) => ((from as f64 * 1000.).max(lo), (to as f64 * 1000.).min(hi)),
+            None => (from as f64 * 1000., to as f64 * 1000.),
+        };
+        if b > a {
+            spans.push((a, b, clock.hour.rem_euclid(24) as usize, 0.));
+        }
+        from = to;
+    }
+    let lasted = |hour: usize| spans.iter().filter(|span| span.2 == hour).map(|span| span.1 - span.0).sum::<f64>();
+    let lasts: Vec<f64> = spans.iter().map(|span| lasted(span.2)).collect();
+    spans.iter().zip(lasts).map(|(span, lasted)| (span.0, span.1, span.2, lasted)).collect()
 }
 
 impl Period {
@@ -200,6 +365,7 @@ impl Period {
                 let next = if t.month0 == 11 { (i64::from(t.year) + 1, 1) } else { (i64::from(t.year), i64::from(t.month0) + 2) };
                 (days_from_civil(next.0, next.1, 1) - days_from_civil(i64::from(t.year), i64::from(t.month0) + 1, 1)) as usize
             }
+            Span::Custom => unreachable!("Which only produces Week or Month"),
         };
         let mut days = Vec::with_capacity(length + 1);
         let mut day = first;
@@ -207,45 +373,69 @@ impl Period {
             days.push(day as f64 * 1000.);
             day = midnight(local, day + 26 * 3600);
         }
+        let hours = days.windows(2).map(|bounds| day_hour_spans(local, bounds[0], bounds[1], None)).collect();
+        let (from, to) = (days[0], days[length]);
+        Period { days, hours, from, to, span: which.span(), so_far: which.so_far(), now }
+    }
+
+    /// Build a custom half-open `[from, to)` period. When `range.to` is `None`, `to` defaults
+    /// to `now`. Clamps effective end (`until`) to `now` with `so_far = true` when `to > now`.
+    pub fn between(now: f64, range: Range, local: Local) -> Result<Period, String> {
+        let from = range.from;
+        let to = range.to.unwrap_or(now);
+        if !from.is_finite() || !to.is_finite() || !now.is_finite() {
+            return Err("custom range timestamps must be finite".into());
+        }
+        if from >= now {
+            return Err("--from must be earlier than now".into());
+        }
+        if from >= to {
+            return Err("--from must be earlier than --to".into());
+        }
+        let mut day = midnight(local, (from / 1000.).floor() as i64);
+        let mut days = vec![day as f64 * 1000.];
+        loop {
+            day = midnight(local, day + 26 * 3600);
+            days.push(day as f64 * 1000.);
+            if days.len() - 1 > MAX_CUSTOM_DAYS {
+                return Err(format!("custom range cannot exceed {MAX_CUSTOM_DAYS} local days"));
+            }
+            if day as f64 * 1000. >= to {
+                break;
+            }
+        }
+        let so_far = to > now;
+        let until = to.min(now.max(from));
         let hours = days
             .windows(2)
-            .map(|bounds| {
-                let (mut from, end) = ((bounds[0] / 1000.) as i64, (bounds[1] / 1000.) as i64);
-                let mut spans: Vec<(f64, f64, usize, f64)> = vec![];
-                while from < end {
-                    // To the end of the hour the clock shows. Clocks change on the hour.
-                    let clock = at(local, from);
-                    let to = (from + 3600 - i64::from(clock.minute * 60 + clock.second)).min(end);
-                    spans.push((from as f64 * 1000., to as f64 * 1000., clock.hour.rem_euclid(24) as usize, 0.));
-                    from = to;
-                }
-                let lasted = |hour: usize| spans.iter().filter(|span| span.2 == hour).map(|span| span.1 - span.0).sum::<f64>();
-                let lasts: Vec<f64> = spans.iter().map(|span| lasted(span.2)).collect();
-                spans.iter().zip(lasts).map(|(span, lasted)| (span.0, span.1, span.2, lasted)).collect()
-            })
+            .map(|bounds| day_hour_spans(local, bounds[0], bounds[1], Some((from, until))))
             .collect();
-        Period { days, hours, span: which.span(), so_far: which.so_far(), now }
+        Ok(Period { days, hours, from, to, span: Span::Custom, so_far, now })
     }
-    /// How many days it has.
+
+    /// How many local calendar days it spans.
     pub fn len(&self) -> usize {
         self.days.len() - 1
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    pub fn is_custom(&self) -> bool {
+        self.span == Span::Custom
+    }
     pub fn start(&self) -> f64 {
-        self.days[0]
+        self.from
     }
     pub fn end(&self) -> f64 {
-        self.days[self.len()]
+        self.to
     }
-    /// The midnight its last day begins at.
+    /// The midnight its last local day begins at.
     pub fn last_day(&self) -> f64 {
         self.days[self.len() - 1]
     }
     /// Where the period's records stop: its end, or now when it is still running.
     pub fn until(&self) -> f64 {
-        self.end().min(self.now.max(self.start()))
+        self.to.min(self.now.max(self.from))
     }
 }
 
@@ -1418,6 +1608,71 @@ impl<T: Clone> PerDay<T> {
     }
 }
 
+impl<T> PerDay<T> {
+    pub fn from_vec(values: Vec<T>, known: (usize, usize)) -> PerDay<T> {
+        PerDay { values, known }
+    }
+}
+
+/// Twenty-four hourly agent averages for one day. For calendar periods (`covered: None`) every
+/// hour serializes as a number, keeping week/month JSON byte-for-byte identical; for custom
+/// windows (`covered: Some(mask)`), hours outside `[from, until)` serialize as `null`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DayHours {
+    values: [f32; 24],
+    covered: Option<[bool; 24]>,
+}
+
+impl Default for DayHours {
+    fn default() -> Self {
+        Self::full([0.; 24])
+    }
+}
+
+impl DayHours {
+    pub fn full(values: [f32; 24]) -> Self {
+        Self { values, covered: None }
+    }
+
+    pub fn masked(values: [f32; 24], covered: [bool; 24]) -> Self {
+        Self { values, covered: Some(covered) }
+    }
+
+    pub fn is_covered(&self, hour: usize) -> bool {
+        self.covered.is_none_or(|mask| mask[hour])
+    }
+}
+
+impl std::ops::Deref for DayHours {
+    type Target = [f32; 24];
+    fn deref(&self) -> &[f32; 24] {
+        &self.values
+    }
+}
+
+impl std::ops::DerefMut for DayHours {
+    fn deref_mut(&mut self) -> &mut [f32; 24] {
+        &mut self.values
+    }
+}
+
+impl<'a> IntoIterator for &'a DayHours {
+    type Item = &'a f32;
+    type IntoIter = std::slice::Iter<'a, f32>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.values.iter()
+    }
+}
+
+impl Serialize for DayHours {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.covered {
+            None => self.values.serialize(serializer),
+            Some(mask) => serializer.collect_seq((0..24).map(|h| mask[h].then_some(self.values[h]))),
+        }
+    }
+}
+
 impl<T> std::ops::Deref for PerDay<T> {
     type Target = Vec<T>;
     fn deref(&self) -> &Vec<T> {
@@ -1452,12 +1707,16 @@ pub fn printed_json(report: &Recap) -> Result<String, serde_json::Error> {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Recap {
-    /// `week` or `month`.
+    /// `week`, `month`, or `custom`.
     pub period: Span,
     /// Local dates, `2026-11-09`, for the period's first and last day.
     pub from: String,
     pub to: String,
     pub so_far: bool,
+    /// Exact effective bounds for a custom window (`period: "custom"`). Omitted on calendar
+    /// weeks and months so their JSON stays byte-for-byte identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<Window>,
     /// Days of the period on or after the first record on this machine, out of the days elapsed.
     pub days_recorded: u32,
     pub days_elapsed: u32,
@@ -1472,7 +1731,7 @@ pub struct Recap {
     /// Agent hours for each day of the period, its first day first.
     pub by_day: PerDay<f64>,
     /// Agents running, on average, in each hour of each day.
-    pub by_hour: PerDay<[f32; 24]>,
+    pub by_hour: PerDay<DayHours>,
     /// Days with any agent time, and the agent hours of a typical one: their median.
     pub days_active: u32,
     pub typical_day: Option<f64>,
@@ -1606,12 +1865,22 @@ fn outside(spans: &[(f64, f64)], cover: &[(f64, f64)], lo: f64, hi: f64) -> Vec<
 /// time, so a day with 25 hours in it can hold 25. An hour's number is agents on average:
 /// the time in that hour on the clock over the time the hour lasted that day, so one agent
 /// all day is 1 in every hour, the hour that comes twice when clocks go back included.
-fn spread_into(by_day: &mut PerDay<f64>, by_hour: &mut PerDay<[f32; 24]>, period: &Period, a: f64, b: f64) {
-    for (day, bounds) in period.days.windows(2).enumerate() {
-        if b.min(bounds[1]) - a.max(bounds[0]) <= 0. {
+fn spread_into(by_day: &mut PerDay<f64>, by_hour: &mut PerDay<DayHours>, period: &Period, a: f64, b: f64) {
+    if b <= a || period.days.len() < 2 {
+        return;
+    }
+    // `period.days` is strictly increasing; skip directly to the first day ending after `a`.
+    let first = period.days[1..].partition_point(|&end| end <= a);
+    for day in first..period.len() {
+        let (day_start, day_end) = (period.days[day], period.days[day + 1]);
+        if day_start >= b {
+            break;
+        }
+        let overlap = b.min(day_end) - a.max(day_start);
+        if overlap <= 0. {
             continue;
         }
-        by_day[day] += (b.min(bounds[1]) - a.max(bounds[0])) / HOUR;
+        by_day[day] += overlap / HOUR;
         for &(from, to, hour, lasted) in &period.hours[day] {
             let part = b.min(to) - a.max(from);
             if part > 0. {
@@ -1716,6 +1985,56 @@ pub fn lines_text(sign: char, n: u64) -> String {
     }
 }
 
+/// Exact effective window metadata for custom periods (`None` for calendar weeks/months).
+pub(crate) fn period_window(period: &Period, first_record: Option<f64>, local: Local) -> Option<Window> {
+    if !period.is_custom() {
+        return None;
+    }
+    let (lo, hi) = (period.start(), period.until());
+    let recorded_from = first_record
+        .filter(|&first| first < hi)
+        .map(|first| local_rfc3339(local, lo.max(first)));
+    Some(Window {
+        from: local_rfc3339(local, period.start()),
+        to: local_rfc3339(local, period.end()),
+        until: local_rfc3339(local, hi),
+        recorded_from,
+        bounds: "[)".into(),
+    })
+}
+
+/// Days elapsed and days recorded in `period`, clipped to `[lo, hi)` so a sub-day window
+/// strictly before `first_record` on the same day never reports `days_recorded: 1`.
+pub(crate) fn coverage_days(period: &Period, first_record: Option<f64>) -> (u32, u32, usize) {
+    let (lo, hi) = (period.start(), period.until());
+    let length = period.len();
+    let elapsed = period.days.windows(2).filter(|d| d[0].max(lo) < d[1].min(hi)).count() as u32;
+    let recorded = match first_record {
+        Some(first) => period
+            .days
+            .windows(2)
+            .filter(|d| {
+                let (day_lo, day_hi) = (d[0].max(lo), d[1].min(hi));
+                day_lo < day_hi && day_hi > first
+            })
+            .count() as u32,
+        None => 0,
+    };
+    let first_recorded = match first_record {
+        Some(first) if period.is_custom() => period
+            .days
+            .windows(2)
+            .position(|d| {
+                let (day_lo, day_hi) = (d[0].max(lo), d[1].min(hi));
+                day_lo < day_hi && day_hi > first
+            })
+            .unwrap_or(length),
+        Some(first) => period.days.windows(2).position(|d| d[1] > first).unwrap_or(length),
+        None => length,
+    };
+    (elapsed, recorded, first_recorded)
+}
+
 struct ScopeFacts<'a> {
     runs: &'a [&'a Run],
     asks: &'a [&'a Ask],
@@ -1727,7 +2046,7 @@ struct ScopeFacts<'a> {
 
 struct GlobalExtras<'a> {
     by_day: PerDay<f64>,
-    by_hour: PerDay<[f32; 24]>,
+    by_hour: PerDay<DayHours>,
     edges: Vec<(f64, i64)>,
     projects: HashSet<&'a str>,
 }
@@ -2046,24 +2365,32 @@ fn summarize_scope<'a>(
 
 pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Recap {
     let (lo, hi) = (period.start(), period.until());
-    let elapsed = period.days.windows(2).filter(|d| d[0] < hi).count() as u32;
-    let recorded = match facts.first_record {
-        Some(first) => period.days.windows(2).filter(|d| d[0] < hi && d[1] > first).count() as u32,
-        None => 0,
-    };
+    let (elapsed, recorded, first_recorded) = coverage_days(period, facts.first_record);
     let length = period.len();
-    let first_recorded = match facts.first_record {
-        Some(first) => period.days.windows(2).position(|d| d[1] > first).unwrap_or(length),
-        None => length,
-    };
     let known = (first_recorded, elapsed as usize);
+    let by_hour = if period.is_custom() {
+        let rows = (0..length)
+            .map(|day| {
+                let mut mask = [false; 24];
+                for &(_, _, hour, lasted) in &period.hours[day] {
+                    if lasted > 0. {
+                        mask[hour] = true;
+                    }
+                }
+                DayHours::masked([0.; 24], mask)
+            })
+            .collect();
+        PerDay::from_vec(rows, known)
+    } else {
+        PerDay::new(length, DayHours::default(), known)
+    };
     let runs: Vec<&Run> = facts.runs.iter().collect();
     let asks: Vec<&Ask> = facts.asks.iter().collect();
     let handoffs: Vec<&Handoff> = facts.handoffs.iter().collect();
     let turns: Vec<&Turn> = facts.turns.iter().collect();
     let mut extras = GlobalExtras {
         by_day: PerDay::new(length, 0., known),
-        by_hour: PerDay::new(length, [0.; 24], known),
+        by_hour,
         edges: vec![],
         projects: HashSet::new(),
     };
@@ -2084,6 +2411,7 @@ pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Recap {
         from: date(local, period.start()),
         to: date(local, period.last_day()),
         so_far: period.so_far,
+        window: period_window(period, facts.first_record, local),
         days_recorded: recorded,
         days_elapsed: elapsed,
         days: length as u32,
@@ -2128,12 +2456,16 @@ pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Recap {
         match period.span {
             Span::Week => format!("{day} {:02}:{:02}", t.hour, t.minute),
             Span::Month => format!("{day} {}, {:02}:{:02}", t.day, t.hour, t.minute),
+            Span::Custom => format!("{:04}-{:02}-{:02} {:02}:{:02}", t.year, t.month0 + 1, t.day, t.hour, t.minute),
         }
     });
     let mut active: Vec<f64> = recap.by_day.iter().copied().filter(|hours| *hours > 0.).collect();
     active.sort_by(f64::total_cmp);
     recap.days_active = active.len() as u32;
-    recap.typical_day = (!active.is_empty()).then(|| {
+    let sub_day_custom = period.is_custom()
+        && (hi - lo) < 24. * HOUR
+        && !(lo <= period.days[0] && hi >= period.days[1]);
+    recap.typical_day = (!sub_day_custom && !active.is_empty()).then(|| {
         let mid = active.len() / 2;
         if active.len() % 2 == 1 { active[mid] } else { (active[mid - 1] + active[mid]) / 2. }
     });
@@ -2401,17 +2733,23 @@ fn demo_fill(db: &Connection, period: &Period, first_weekday: usize) -> rusqlite
         )?;
         Ok(())
     };
+    // For custom periods, fill surrounding calendar days (up to `now`) before `read_from`
+    // slices to `[period.start(), period.until())`, so sub-day slices get realistic runs.
+    let fill_until = if period.is_custom() {
+        period.days[period.len()].min(period.now)
+    } else {
+        period.until()
+    };
     for day in 0..period.len() {
-        let (day_start, day_end) = (period.days[day], period.days[day + 1].min(period.until()));
-        if day_start >= period.until() {
+        let (day_start, day_end) = (period.days[day], period.days[day + 1].min(fill_until));
+        if day_start >= fill_until {
             break;
         }
-        // A month is the same working week over again, each day busier or quieter than the
-        // last by a repeatable amount, and busier as the month goes on.
+        // A month or custom range repeats the working week with repeatable day-to-day drift.
         let tasks = match period.span {
             Span::Week => PER_DAY[day],
-            Span::Month => {
-                let drift = 0.72 + 0.4 * day as f64 / period.len() as f64 + 0.3 * chance(7_919 + day as u64);
+            Span::Month | Span::Custom => {
+                let drift = 0.72 + 0.4 * day as f64 / period.len().max(1) as f64 + 0.3 * chance(7_919 + day as u64);
                 (PER_DAY[(first_weekday + day) % 7] as f64 * drift).round() as u64
             }
         };
@@ -2498,7 +2836,7 @@ fn demo_fill(db: &Connection, period: &Period, first_weekday: usize) -> rusqlite
                     db.execute(&format!("INSERT INTO {P}nodes VALUES(?1,?2,NULL,?3)"), params![format!("q{run_no}"), thread, run])?;
                     db.execute(
                         &format!("INSERT INTO {P}runtime_requests VALUES(?1,?2,?3,'user_input','resolved',?4,?5)"),
-                        params![format!("a{run_no}"), thread, format!("q{run_no}"), iso(asked), iso((asked + wait).min(period.until()))],
+                        params![format!("a{run_no}"), thread, format!("q{run_no}"), iso(asked), iso((asked + wait).min(fill_until))],
                     )?;
                 }
                 if next() < 0.33 {
@@ -2509,7 +2847,7 @@ fn demo_fill(db: &Connection, period: &Period, first_weekday: usize) -> rusqlite
                         &format!("INSERT INTO {P}subagents VALUES(?1,?2,?3)"),
                         params![format!("s{run_no}"), thread, json!({"runId": run, "origin": if next() < 0.2 { "provider_native" } else { "app_owned" },
                             "status": if ended < 0.975 { "completed" } else { "failed" }, "model": child.0, "startedAt": iso(started + length * 0.2),
-                            "completedAt": iso((started + length * 0.2 + took).min(period.until()))}).to_string()],
+                            "completedAt": iso((started + length * 0.2 + took).min(fill_until))}).to_string()],
                     )?;
                 }
                 let input = (0.4 + next() * 9.5) * 1e6;
@@ -3876,6 +4214,283 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].project_id.as_deref(), Some("p1"));
         assert_eq!(list[0].title.as_deref(), Some("Renamed Live"));
+    }
+
+    #[test]
+    fn parse_rfc3339_validates_calendar_offsets_and_truncates_millis() {
+        let base = ms("2026-12-15T22:00:00.000Z").unwrap();
+        assert_eq!(parse_rfc3339("2026-12-15T22:00:00Z"), Some(base));
+        assert_eq!(parse_rfc3339("2026-12-15t22:00:00z"), Some(base));
+        assert_eq!(parse_rfc3339("2026-12-15T14:00:00-08:00"), Some(base));
+        assert_eq!(parse_rfc3339("2026-12-16T03:30:00+05:30"), Some(base));
+        assert_eq!(parse_rfc3339("2026-12-15T22:00:00+00:00"), Some(base));
+        assert_eq!(parse_rfc3339("2026-12-15T22:00:00-00:00"), Some(base));
+        // Fractional seconds truncate to integer milliseconds without rolling over.
+        assert_eq!(parse_rfc3339("2026-12-15T22:00:00.5Z"), Some(base + 500.));
+        assert_eq!(parse_rfc3339("2026-12-15T22:00:00.12Z"), Some(base + 120.));
+        assert_eq!(parse_rfc3339("2026-12-15T22:00:00.123999Z"), Some(base + 123.));
+        assert_eq!(parse_rfc3339("2026-12-15T23:59:59.9999Z"), Some(ms("2026-12-15T23:59:59.999Z").unwrap()));
+        // Leap years vs non-leap years.
+        assert!(parse_rfc3339("2024-02-29T12:00:00Z").is_some());
+        assert!(parse_rfc3339("2000-02-29T12:00:00Z").is_some());
+        for bad in [
+            "",
+            "2026-12-15",
+            "2026-12-15T14:00:00",
+            "2026-12-15 14:00:00Z",
+            "2026-02-29T12:00:00Z",
+            "1900-02-29T12:00:00Z",
+            "2026-04-31T12:00:00Z",
+            "2026-00-15T12:00:00Z",
+            "2026-13-15T12:00:00Z",
+            "2026-12-00T12:00:00Z",
+            "2026-12-15T24:00:00Z",
+            "2026-12-15T14:60:00Z",
+            "2026-12-15T14:00:60Z",
+            "2026-12-15T14:00:00.Z",
+            "2026-12-15T14:00:00+24:00",
+            "2026-12-15T14:00:00-08:60",
+            "2026-12-15T14:00:00-0800",
+            "2026-12-15T14:00:00-8:00",
+            "2026-12-15T14:00:00PST",
+            " 2026-12-15T14:00:00Z",
+            "2026-12-15T14:00:00Z ",
+            "2026-12-15T14:00:00Zextra",
+            "+026-12-15T14:00:00Z",
+        ] {
+            assert_eq!(parse_rfc3339(bad), None, "should reject {bad:?}");
+        }
+        // Round-trip local_rfc3339 across fixed offsets and DST fall-back.
+        let pst = |s: i64| Some(utc(s - 8 * 3600));
+        let ist = |s: i64| Some(utc(s + 5 * 3600 + 30 * 60));
+        let la_dst = |s: i64| {
+            // 2026-11-01T09:00:00Z is when America/Los_Angeles falls back from -07:00 to -08:00.
+            let change = (ms("2026-11-01T09:00:00.000Z").unwrap() / 1000.) as i64;
+            Some(utc(s + if s < change { -7 * 3600 } else { -8 * 3600 }))
+        };
+        assert_eq!(local_rfc3339(&pst, base), "2026-12-15T14:00:00.000-08:00");
+        assert_eq!(local_rfc3339(&ist, base), "2026-12-16T03:30:00.000+05:30");
+        assert_eq!(local_rfc3339(&|s| Some(utc(s)), base), "2026-12-15T22:00:00.000Z");
+        let pdt_130 = parse_rfc3339("2026-11-01T01:30:00-07:00").unwrap();
+        let pst_130 = parse_rfc3339("2026-11-01T01:30:00-08:00").unwrap();
+        assert_eq!(local_rfc3339(&la_dst, pdt_130), "2026-11-01T01:30:00.000-07:00");
+        assert_eq!(local_rfc3339(&la_dst, pst_130), "2026-11-01T01:30:00.000-08:00");
+        assert_eq!(parse_rfc3339(&local_rfc3339(&la_dst, pdt_130)), Some(pdt_130));
+        assert_eq!(parse_rfc3339(&local_rfc3339(&la_dst, pst_130)), Some(pst_130));
+    }
+
+    #[test]
+    fn custom_sub_day_window_is_honest_about_hours_coverage_and_typical_day() {
+        let pst = |s: i64| Some(utc(s - 8 * 3600));
+        let from = parse_rfc3339("2026-12-15T14:30:00-08:00").unwrap();
+        let to = parse_rfc3339("2026-12-15T16:15:00-08:00").unwrap();
+        let now = parse_rfc3339("2026-12-15T18:00:00-08:00").unwrap();
+        let period = Period::between(now, Range { from, to: Some(to) }, &pst).unwrap();
+        assert_eq!((period.span, period.so_far, period.len()), (Span::Custom, false, 1));
+
+        // 1 agent running continuously across [14:30, 16:15): 1.75h total, 1.0 avg in partial hours 14 and 16 and full hour 15.
+        let mut run = Run::default();
+        run.id = "r1".into();
+        run.thread = "t1".into();
+        run.provider = "claudeAgent".into();
+        run.model = "claude-opus-5-5".into();
+        run.status = "completed".into();
+        run.requested = from - HOUR;
+        run.started = Some(from - HOUR);
+        run.completed = Some(to + HOUR);
+        let facts = Facts {
+            runs: vec![run.clone()],
+            first_record: Some(parse_rfc3339("2026-12-15T10:00:00-08:00").unwrap()),
+            ..Facts::default()
+        };
+        let r = summarize(&facts, &period, &pst);
+        assert_eq!(r.period, Span::Custom);
+        assert_eq!((r.from.as_str(), r.to.as_str(), r.so_far), ("2026-12-15", "2026-12-15", false));
+        assert_eq!((r.days, r.days_elapsed, r.days_recorded, r.typical_day), (1, 1, 1, None));
+        assert!((r.hours - 1.75).abs() < 1e-9, "hours={}", r.hours);
+        assert_eq!(
+            r.window,
+            Some(Window {
+                from: "2026-12-15T14:30:00.000-08:00".into(),
+                to: "2026-12-15T16:15:00.000-08:00".into(),
+                until: "2026-12-15T16:15:00.000-08:00".into(),
+                recorded_from: Some("2026-12-15T14:30:00.000-08:00".into()),
+                bounds: "[)".into(),
+            })
+        );
+        let json: serde_json::Value = serde_json::from_str(&printed_json(&r).unwrap()).unwrap();
+        assert_eq!(json["schema"], 1);
+        assert_eq!(json["period"], "custom");
+        assert!(json["typical_day"].is_null());
+        let hours = json["by_hour"][0].as_array().unwrap();
+        assert_eq!(hours.len(), 24);
+        for h in 0..24 {
+            if (14..=16).contains(&h) {
+                let v = hours[h].as_f64().unwrap_or_else(|| panic!("hour {h} was null"));
+                assert!((v - 1.0).abs() < 1e-5, "hour {h}={v}");
+            } else {
+                assert!(hours[h].is_null(), "hour {h} should be null, got {}", hours[h]);
+            }
+        }
+
+        // Sub-day window strictly before first_record on the same day must report days_recorded: 0 and recorded_from: null.
+        let early_from = parse_rfc3339("2026-12-15T08:00:00-08:00").unwrap();
+        let early_to = parse_rfc3339("2026-12-15T09:30:00-08:00").unwrap();
+        let early_period = Period::between(now, Range { from: early_from, to: Some(early_to) }, &pst).unwrap();
+        let early_facts = Facts {
+            first_record: Some(parse_rfc3339("2026-12-15T10:00:00-08:00").unwrap()),
+            ..Facts::default()
+        };
+        let early = summarize(&early_facts, &early_period, &pst);
+        assert_eq!((early.days, early.days_elapsed, early.days_recorded, early.first_recorded_day), (1, 1, 0, 1));
+        assert_eq!(early.window.as_ref().unwrap().recorded_from, None);
+        let early_json: serde_json::Value = serde_json::from_str(&printed_json(&early).unwrap()).unwrap();
+        assert!(early_json["by_day"][0].is_null() && early_json["by_hour"][0].is_null());
+
+        // to > now clamps until to now and sets so_far: true.
+        let live_now = parse_rfc3339("2026-12-15T15:15:00-08:00").unwrap();
+        let live_period = Period::between(live_now, Range { from, to: Some(to) }, &pst).unwrap();
+        assert!(live_period.so_far);
+        let live = summarize(&facts, &live_period, &pst);
+        assert!(live.so_far);
+        let w = live.window.as_ref().unwrap();
+        assert_eq!(w.to, "2026-12-15T16:15:00.000-08:00");
+        assert_eq!(w.until, "2026-12-15T15:15:00.000-08:00");
+        let live_json: serde_json::Value = serde_json::from_str(&printed_json(&live).unwrap()).unwrap();
+        assert!((live_json["by_hour"][0][14].as_f64().unwrap() - 1.0).abs() < 1e-5);
+        assert!((live_json["by_hour"][0][15].as_f64().unwrap() - 1.0).abs() < 1e-5);
+        assert!(live_json["by_hour"][0][16].is_null());
+
+        // DST fall-back partial window [01:30 PDT, 01:30 PST) averages over 90 covered minutes.
+        let la_dst = |s: i64| {
+            let change = (ms("2026-11-01T09:00:00.000Z").unwrap() / 1000.) as i64;
+            Some(utc(s + if s < change { -7 * 3600 } else { -8 * 3600 }))
+        };
+        let dst_from = parse_rfc3339("2026-11-01T01:30:00-07:00").unwrap();
+        let dst_to = parse_rfc3339("2026-11-01T01:30:00-08:00").unwrap();
+        let dst_period = Period::between(dst_to + HOUR, Range { from: dst_from, to: Some(dst_to) }, &la_dst).unwrap();
+        let mut dst_run = run;
+        dst_run.started = Some(dst_from);
+        dst_run.completed = Some(dst_to);
+        let dst_r = summarize(&Facts { runs: vec![dst_run], first_record: Some(dst_from), ..Facts::default() }, &dst_period, &la_dst);
+        assert!((dst_r.hours - 1.0).abs() < 1e-9);
+        assert!((dst_r.by_hour[0][1] - 1.0).abs() < 1e-5, "dst hour 1 = {}", dst_r.by_hour[0][1]);
+        assert!(!dst_r.by_hour[0].is_covered(0) && dst_r.by_hour[0].is_covered(1) && !dst_r.by_hour[0].is_covered(2));
+    }
+
+    #[test]
+    fn custom_period_bounds_and_calendar_json_parity() {
+        let z = |s: i64| Some(utc(s));
+        let now = parse_rfc3339("2026-12-15T18:00:00Z").unwrap();
+        assert!(Period::between(now, Range { from: now, to: None }, &z).is_err());
+        assert!(Period::between(now, Range { from: now + 1000., to: None }, &z).is_err());
+        let a = parse_rfc3339("2026-12-15T14:00:00Z").unwrap();
+        assert!(Period::between(now, Range { from: a, to: Some(a) }, &z).is_err());
+        assert!(Period::between(now, Range { from: a, to: Some(a - 1000.) }, &z).is_err());
+        // Leap year 2024 is exactly 366 local days (allowed); 1ms longer is 367 local days (rejected).
+        let y24 = parse_rfc3339("2024-01-01T00:00:00Z").unwrap();
+        let y25 = parse_rfc3339("2025-01-01T00:00:00Z").unwrap();
+        assert_eq!(Period::between(now, Range { from: y24, to: Some(y25) }, &z).unwrap().len(), 366);
+        assert!(Period::between(now, Range { from: y24, to: Some(y25 + 1.) }, &z).is_err());
+
+        // Calendar periods omit `"window"` completely and emit 24 numeric hours per known day.
+        for which in [Which::LastWeek, Which::ThisWeek, Which::LastMonth, Which::ThisMonth] {
+            let p = Period::new(now, which, &z);
+            let r = demo(&p, &z).unwrap();
+            assert_eq!(r.window, None);
+            let text = printed_json(&r).unwrap();
+            assert!(!text.contains("\"window\""), "{which:?} serialized window");
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            for day in v["by_hour"].as_array().unwrap() {
+                if let Some(hours) = day.as_array() {
+                    assert!(hours.iter().all(|h| h.is_number()), "{which:?} had null hour");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn custom_demo_handles_two_hour_slice_and_fourteen_day_range() {
+        let pst = |s: i64| Some(utc(s - 8 * 3600));
+        let now = parse_rfc3339("2026-12-15T20:00:00-08:00").unwrap();
+        let slice = Period::between(
+            now,
+            Range {
+                from: parse_rfc3339("2026-12-15T14:00:00-08:00").unwrap(),
+                to: Some(parse_rfc3339("2026-12-15T16:00:00-08:00").unwrap()),
+            },
+            &pst,
+        ).unwrap();
+        let r_slice = demo(&slice, &pst).unwrap();
+        assert_eq!((r_slice.period, r_slice.days, r_slice.typical_day), (Span::Custom, 1, None));
+        assert!(r_slice.runs > 0 && r_slice.hours > 0., "2h demo slice should have data: {r_slice:?}");
+        assert!(r_slice.window.is_some());
+
+        let fortnight = Period::between(
+            now,
+            Range {
+                from: parse_rfc3339("2026-12-01T00:00:00-08:00").unwrap(),
+                to: Some(parse_rfc3339("2026-12-15T00:00:00-08:00").unwrap()),
+            },
+            &pst,
+        ).unwrap();
+        let r_14d = demo(&fortnight, &pst).unwrap();
+        assert_eq!((r_14d.period, r_14d.days), (Span::Custom, 14));
+        assert!(r_14d.runs > 0 && r_14d.typical_day.is_some());
+
+        // Custom range composes cleanly with ProjectMode::ByProject on both demo and synthetic DBs.
+        let r_demo_proj = demo_with(&slice, &pst, ProjectMode::ByProject).unwrap();
+        assert_eq!(r_demo_proj.period, Span::Custom);
+        assert!(r_demo_proj.window.is_some());
+        let buckets = r_demo_proj.by_project.as_ref().unwrap();
+        assert!(!buckets.is_empty());
+        assert_eq!(buckets.iter().map(|b| b.runs).sum::<u32>(), r_demo_proj.runs);
+        assert!((buckets.iter().map(|b| b.hours).sum::<f64>() - r_demo_proj.hours).abs() < 1e-6);
+
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(DEMO_SCHEMA).unwrap();
+        db.execute_batch(
+            "CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace_root TEXT NOT NULL, deleted_at TEXT);
+             INSERT INTO projection_projects VALUES('p1', 'Alpha', '/never/p1', NULL);
+             INSERT INTO projection_projects VALUES('p2', 'Beta', '/never/p2', NULL);",
+        ).unwrap();
+        let from = parse_rfc3339("2026-12-15T14:00:00-08:00").unwrap();
+        let to = parse_rfc3339("2026-12-15T16:00:00-08:00").unwrap();
+        for (tid, pid, rid, start, end) in [
+            ("t1", "p1", "r1", from - HOUR, from + HOUR),   // overlaps [14:00, 15:00) -> 1h
+            ("t2", "p2", "r2", from + 0.5 * HOUR, to),      // [14:30, 16:00) -> 1.5h
+            ("t3", "p2", "r3", to + HOUR, to + 2. * HOUR),  // outside window
+        ] {
+            db.execute(
+                &format!("INSERT INTO {P}threads VALUES(?1,?2,NULL,NULL)"),
+                params![tid, serde_json::json!({"projectId": pid, "createdAt": iso(from - 2. * HOUR)}).to_string()],
+            ).unwrap();
+            db.execute(
+                &format!("INSERT INTO {P}runs VALUES(?1,?2,1,?3,?4,?5)"),
+                params![rid, tid, serde_json::json!({"status":"completed","providerInstanceId":"claudeAgent","startedAt":iso(start),"modelSelection":{"model":"claude-opus-5-5"}}).to_string(), iso(start), iso(end)],
+            ).unwrap();
+        }
+        let facts = read_from_with(&db, Path::new("fixture"), &slice, ProjectMode::ByProject).unwrap();
+        let got = summarize(&facts, &slice, &pst);
+        assert_eq!((got.period, got.runs, got.typical_day), (Span::Custom, 2, None));
+        assert!(got.window.is_some());
+        let got_proj = got.by_project.as_ref().unwrap();
+        assert_eq!(got_proj.len(), 2);
+        assert_eq!((got_proj[0].project_id.as_deref(), got_proj[0].title.as_deref(), got_proj[0].runs), (Some("p1"), Some("Alpha"), 1));
+        assert!((got_proj[0].hours - 1.0).abs() < 1e-9);
+        assert_eq!((got_proj[1].project_id.as_deref(), got_proj[1].title.as_deref(), got_proj[1].runs), (Some("p2"), Some("Beta"), 1));
+        assert!((got_proj[1].hours - 1.5).abs() < 1e-9);
+        // Empty custom window with --by-project emits `by_project: []`.
+        let empty_slice = Period::between(
+            now,
+            Range {
+                from: parse_rfc3339("2026-12-15T12:00:00-08:00").unwrap(),
+                to: Some(parse_rfc3339("2026-12-15T13:00:00-08:00").unwrap()),
+            },
+            &pst,
+        ).unwrap();
+        let empty_got = summarize(&read_from_with(&db, Path::new("fixture"), &empty_slice, ProjectMode::ByProject).unwrap(), &empty_slice, &pst);
+        assert_eq!((empty_got.runs, empty_got.by_project.as_deref()), (0, Some(&[][..])));
     }
 
 }

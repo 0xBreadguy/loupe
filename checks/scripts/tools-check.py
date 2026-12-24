@@ -727,6 +727,7 @@ def calls_of(w, p):
     children = by_dates | by_rows
     provider_of = {t['id']: t['provider'] for t in w.threads}
     out = []
+    outside_ended = []
     run_items = collections.defaultdict(list)
     for rowid, it in enumerate(w.items):
         run_items[it['run']].append((rowid, it))
@@ -764,6 +765,11 @@ def calls_of(w, p):
                 note('run requested exactly at the end')
         if it['run'] is None and it['thread'] not in children and in_window:
             note('no-run call on a thread found by neither route, left out')
+        if is_tool and by_run and not in_window and instant is not None:
+            end_out = ms(rec.get('completedAt', ABSENT))
+            if end_out is not None and end_out >= instant:
+                thread_out = it['thread'] if it['run'] is None else runs[it['run']]['thread']
+                outside_ended.append((thread_out, instant, end_out))
         if not is_tool or not in_window or not by_run:
             continue
         if it['run'] is None:
@@ -833,16 +839,21 @@ def calls_of(w, p):
         out.append(dict(kind=kind_of(it['type'], server, name), name=name, server=server, programs=programs,
                         label=label, start=start, end=end, failed=it['status'] == 'failed',
                         provider=label_of(provider), thread=thread, run=run, exit=code, without_run=run is None))
-    # A recorded end that is not the call's own: within one thread, by that end exactly.
+    # A recorded end that is not the call's own: within one thread, by that end exactly,
+    # including ended calls from overlapping runs/children whose start fell outside [lo, hi).
     groups = collections.defaultdict(list)
+    outside_starts = collections.defaultdict(list)
+    for thread_out, start_out, end_out in outside_ended:
+        outside_starts[(thread_out, end_out)].append(start_out)
     for c in out:
         if c['end'] is not None and c['end'] >= c['start']:
             groups[(c['thread'], c['end'])].append(c)
-    for members in groups.values():
-        if len(members) < 2:
+    for key, members in groups.items():
+        all_starts = [c['start'] for c in members] + outside_starts.get(key, [])
+        if len(all_starts) < 2:
             note('closed together: a single call at that end, left alone')
             continue
-        span = max(c['start'] for c in members) - min(c['start'] for c in members)
+        span = max(all_starts) - min(all_starts)
         if span > 1000:
             for c in members:
                 c['together'] = True
@@ -901,8 +912,11 @@ def ref_period(w, p, together_rule=True):
     firsts = [ms(t['created']) for t in w.threads if ms(t['created']) is not None]
     first = min(firsts) if firsts else None
     b = p['days']
-    elapsed = sum(1 for i in range(p['n']) if b[i] < p['until'])
-    recorded = 0 if first is None else sum(1 for i in range(p['n']) if b[i] < p['until'] and b[i + 1] > first)
+    elapsed = sum(1 for i in range(p['n']) if max(b[i], p['start']) < min(b[i + 1], p['until']))
+    recorded = 0 if first is None else sum(
+        1 for i in range(p['n'])
+        if max(b[i], p['start']) < min(b[i + 1], p['until']) and min(b[i + 1], p['until']) > first
+    )
     cmds = [c for c in cs if c['kind'] == 'shell']
     ended = [c for c in cs if counted(c)]
     kinds = []
@@ -1289,6 +1303,118 @@ def hostile(ctx):
         print('ok   LOUPE_NO_THEMES=1 --tools  rejected as an unknown option, exit 2, nothing on stdout')
 
 
+def custom_range_cli(ctx, template):
+    """Check --tools --json --from/--to CLI behavior, boundary closed_together, no-fallback, and demo."""
+    db_path = ctx.work / 'custom-range.sqlite'
+    shutil.copyfile(template, db_path)
+    db = sqlite3.connect(db_path)
+    # 2026-12-15 14:00-16:00 PST (22:00-24:00 UTC), now = 18:00 PST (2026-12-16 02:00 UTC).
+    now_ms = local_instant('America/Los_Angeles', '2026-12-15T18:00:00')
+    first_rec = '2026-12-15T18:00:00.000Z'  # 10:00 PST
+    db.execute('INSERT INTO %sthreads(thread_id,project_id,title,default_provider,runtime_mode,'
+               'interaction_mode,created_at,updated_at,archived_at,deleted_at,payload_json) '
+               'VALUES (?,?,?,?,?,?,?,?,?,?,?)' % P,
+               ('t1', 'p', 't', 'grok', 'full-access', 'default', first_rec, first_rec, None, None,
+                json.dumps({'threadId': 't1', 'projectId': 'p', 'createdAt': first_rec,
+                            'updatedAt': '2026-12-16T02:00:00.000Z', 'providerInstanceId': 'grok'})))
+    db.execute('INSERT INTO %sruns(run_id,thread_id,ordinal,provider,status,requested_at,completed_at,payload_json) '
+               'VALUES (?,?,?,?,?,?,?,?)' % P,
+               ('r1', 't1', 1, 'grok', 'completed', '2026-12-15T21:00:00.000Z', '2026-12-16T00:00:00.000Z',
+                json.dumps({'runId': 'r1', 'status': 'completed', 'providerInstanceId': 'grok'})))
+    # Straddling closed_together pair: 13:05 PST -> 16:00 PST (outside) and 14:05 PST -> 16:00 PST (inside).
+    for idx, (start, end, cmd) in enumerate([
+        ('2026-12-15T21:05:00.000Z', '2026-12-16T00:00:00.000Z', 'cargo test -p x'),
+        ('2026-12-15T22:05:00.000Z', '2026-12-16T00:00:00.000Z', 'cargo test -p x'),
+        ('2026-12-15T22:10:00.000Z', '2026-12-15T22:10:02.000Z', 'rg -n foo | head'),
+    ], start=1):
+        db.execute('INSERT INTO %sturn_items(turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json) '
+                   'VALUES (?,?,?,?,?,?,?,?)' % P,
+                   ('i%d' % idx, 't1', 'r1', idx, 'command_execution', 'completed', end,
+                    json.dumps({'startedAt': start, 'completedAt': end, 'input': cmd, 'exitCode': 0})))
+    db.commit()
+    db.close()
+
+    r = ctx.run(['--tools', '--json', '--db', db_path, '--now-ms', now_ms,
+                 '--from', '2026-12-15T14:00:00-08:00', '--to', '2026-12-15T16:00:00-08:00'], tz='America/Los_Angeles')
+    if r.returncode != 0:
+        ctx.fail('custom --tools slice', 'exit %d stderr=%r' % (r.returncode, r.stderr[:200]))
+    else:
+        d = json.loads(r.stdout)
+        want_win = {'from': '2026-12-15T14:00:00.000-08:00', 'to': '2026-12-15T16:00:00.000-08:00',
+                    'until': '2026-12-15T16:00:00.000-08:00', 'recorded_from': '2026-12-15T14:00:00.000-08:00', 'bounds': '[)'}
+        if (d['schema'], d['period'], d['calls'], d['closed_together'], d['ms'], d['window']) != (1, 'custom', 2, 1, 2000.0, want_win):
+            ctx.fail('custom --tools straddling closed_together', 'got %r' % ((d['period'], d['calls'], d['closed_together'], d['ms'], d['window']),))
+
+    # Empty custom window never falls back to another period and exits 0.
+    empty = ctx.run(['--tools', '--json', '--db', db_path, '--now-ms', now_ms,
+                     '--from=2026-12-15T16:00:00-08:00', '--to=2026-12-15T17:00:00-08:00'], tz='America/Los_Angeles')
+    if empty.returncode != 0 or json.loads(empty.stdout)['calls'] != 0 or json.loads(empty.stdout)['period'] != 'custom':
+        ctx.fail('custom --tools empty no-fallback', 'exit %d stdout=%r' % (empty.returncode, empty.stdout[:200]))
+
+    # Sub-day window strictly before first_record on same day reports days_recorded: 0 and recorded_from: null.
+    before = ctx.run(['--tools', '--json', '--db', db_path, '--now-ms', now_ms,
+                      '--from', '2026-12-15T08:00:00-08:00', '--to', '2026-12-15T09:00:00-08:00'], tz='America/Los_Angeles')
+    if before.returncode != 0:
+        ctx.fail('custom --tools before first_record', 'exit %d' % before.returncode)
+    else:
+        bd = json.loads(before.stdout)
+        if bd['days_recorded'] != 0 or bd['window']['recorded_from'] is not None:
+            ctx.fail('custom --tools before first_record', 'got days_recorded=%r recorded_from=%r' % (bd['days_recorded'], bd['window']['recorded_from']))
+
+    # to > now clamps until to now and sets so_far: true.
+    clamped = ctx.run(['--tools', '--json', '--db', db_path, '--now-ms', now_ms,
+                       '--from', '2026-12-15T14:00:00-08:00', '--to', '2026-12-15T20:00:00-08:00'], tz='America/Los_Angeles')
+    if clamped.returncode != 0:
+        ctx.fail('custom --tools clamp', 'exit %d' % clamped.returncode)
+    else:
+        cd = json.loads(clamped.stdout)
+        if not cd['so_far'] or cd['window']['until'] != '2026-12-15T18:00:00.000-08:00':
+            ctx.fail('custom --tools clamp', 'got so_far=%r window=%r' % (cd['so_far'], cd['window']))
+
+    # Custom demo (2h slice & 14d range), --by-project composition, and CLI rejections.
+    bp = ctx.run(['--tools', '--json', '--by-project', '--db', db_path, '--now-ms', now_ms,
+                  '--from', '2026-12-15T14:00:00-08:00', '--to', '2026-12-15T16:00:00-08:00'], tz='America/Los_Angeles')
+    if bp.returncode != 0:
+        ctx.fail('custom --tools --by-project', 'exit %d stderr=%r' % (bp.returncode, bp.stderr[:200]))
+    else:
+        bpd = json.loads(bp.stdout)
+        if (bpd['period'], len(bpd['by_project']), bpd['by_project'][0]['project_id'], bpd['by_project'][0]['calls'], bpd['by_project'][0]['closed_together'], bpd['by_project'][0]['ms']) != ('custom', 1, 'p', 2, 1, 2000.0):
+            ctx.fail('custom --tools --by-project', 'got %r' % (bpd.get('by_project'),))
+    bp_empty = ctx.run(['--tools', '--json', '--by-project', '--db', db_path, '--now-ms', now_ms,
+                        '--from=2026-12-15T16:00:00-08:00', '--to=2026-12-15T17:00:00-08:00'], tz='America/Los_Angeles')
+    if bp_empty.returncode != 0 or json.loads(bp_empty.stdout)['by_project'] != []:
+        ctx.fail('custom --tools --by-project empty', 'exit %d stdout=%r' % (bp_empty.returncode, bp_empty.stdout[:200]))
+    bp_demo = ctx.run(['--tools', '--json', '--by-project', '--demo', '--now-ms', now_ms,
+                       '--from', '2026-12-15T14:00:00-08:00', '--to', '2026-12-15T16:00:00-08:00'], tz='America/Los_Angeles')
+    if bp_demo.returncode != 0:
+        ctx.fail('custom --tools --by-project --demo', 'exit %d stderr=%r' % (bp_demo.returncode, bp_demo.stderr[:200]))
+    else:
+        bdd = json.loads(bp_demo.stdout)
+        if bdd['period'] != 'custom' or not bdd['by_project'] or sum(b['calls'] for b in bdd['by_project']) != bdd['calls']:
+            ctx.fail('custom --tools --by-project --demo', 'mismatch calls=%r buckets=%r' % (bdd['calls'], len(bdd['by_project'])))
+    for demo_args in (
+        ['--tools', '--json', '--demo', '--now-ms', now_ms, '--from', '2026-12-15T14:00:00-08:00', '--to', '2026-12-15T16:00:00-08:00'],
+        ['--tools', '--json', '--demo', '--now-ms', now_ms, '--from', '2026-12-01T00:00:00-08:00', '--to', '2026-12-15T00:00:00-08:00'],
+    ):
+        dr = ctx.run(demo_args, tz='America/Los_Angeles')
+        if dr.returncode != 0 or json.loads(dr.stdout)['calls'] <= 0:
+            ctx.fail('custom --tools --demo', 'exit %d stdout=%r' % (dr.returncode, dr.stdout[:200]))
+    for bad in (
+        ['--tools', '--json', '--demo', '--to', '2026-12-15T16:00:00Z'],
+        ['--tools', '--demo', '--from', '2026-12-15T14:00:00Z'],
+        ['--tools', '--json', '--demo', '--month', '--from', '2026-12-15T14:00:00Z'],
+        ['--tools', '--json', '--demo', '--wide', '--from', '2026-12-15T14:00:00Z'],
+        ['--tools', '--json', '--demo', '--now-ms', now_ms, '--from', '2025-01-01T00:00:00Z', '--to', '2026-06-01T00:00:00Z'],
+    ):
+        br = ctx.run(bad, tz='America/Los_Angeles')
+        if br.returncode != 2:
+            ctx.fail('custom --tools bad args %r' % (bad,), 'wanted exit 2, got %d' % br.returncode)
+    nt = ctx.run(['--tools', '--json', '--demo', '--from', '2026-12-15T14:00:00Z'], extra={'LOUPE_NO_THEMES': '1'})
+    if nt.returncode != 2 or "Unknown option" not in nt.stderr:
+        ctx.fail('LOUPE_NO_THEMES=1 --from', 'exit %d stderr=%r' % (nt.returncode, nt.stderr[:200]))
+    print('ok   custom --tools --json --from/--to checks')
+
+
 def local_instant(tz, text):
     return int(datetime.fromisoformat(text).replace(tzinfo=ZoneInfo(tz)).timestamp()) * 1000
 
@@ -1352,6 +1478,7 @@ def main():
     try:
         schemas = templates(work)
         hostile(ctx)
+        custom_range_cli(ctx, schemas['main-096'])
         for n, (name, tz, now, mode) in enumerate(plan):
             if args.only and name != args.only:
                 continue

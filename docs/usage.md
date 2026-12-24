@@ -181,8 +181,8 @@ Options:
 | `--theme NAME` | a [theme](themes.md): a built-in, a file, `omarchy`, or `dark:NAME,light:NAME` |
 | `--themes` | list the themes and say which one is in use |
 | `--theme-check NAME` | a theme's colors, contrast and colorblind separation |
-| `--recap` | [last week on one card](features.md#recap); with `--this-week`, the current week so far; with `--month` or `--this-month`, [a month](features.md#a-month); with `--json`, the numbers (add `--by-project` for a per-project breakdown with project titles, never filesystem paths); `--wide`, `--compact` or `--narrow` picks [the card's size](features.md#the-wide-card) |
-| `--tools` | [what agents ran last week and what failed](features.md#tools); with `--this-week`, `--month`, `--this-month`, `--json`, `--by-project` (requires `--json`) or `--demo`, as `--recap`; `--wide` or `--compact` picks the report's size |
+| `--recap` | [last week on one card](features.md#recap); with `--this-week`, the current week so far; with `--month` or `--this-month`, [a month](features.md#a-month); with `--json`, the numbers (add `--by-project` for a per-project breakdown with project titles, never filesystem paths); with `--json --from TIME [--to TIME]`, a custom `[from, to)` RFC 3339 range with an explicit offset (`Z` or `±HH:MM`, up to 366 local days; composes with `--by-project`); `--wide`, `--compact` or `--narrow` picks [the card's size](features.md#the-wide-card) |
+| `--tools` | [what agents ran last week and what failed](features.md#tools); with `--this-week`, `--month`, `--this-month`, `--json`, `--by-project` (requires `--json`), `--json --from TIME [--to TIME]` or `--demo`, as `--recap`; `--wide` or `--compact` picks the report's size |
 | `--trace [ID]` | [one task on a time axis](features.md#trace): the latest, a thread's latest (its id, or the end of it), or the task that holds a run; with `--json`, the spans |
 | `--telemetry-check` | [check T3 Code telemetry](features.md#telemetry-check) on this machine (local files only, never opens secrets); with `--json`, `--wide`, `--compact` or `--narrow` |
 | `--version` | print the installed version, `loupe X.Y.Z` |

@@ -126,7 +126,8 @@ pub fn period_text(span: Span, from: &str, to: &str) -> String {
         (Span::Week, Some((m1, d1)), Some((m2, d2))) => {
             if m1 == m2 { format!("{} {d1} – {d2}", MONTHS[m1]) } else { format!("{} {d1} – {} {d2}", MONTHS[m1], MONTHS[m2]) }
         }
-        _ => format!("{from} – {to}"),
+        (Span::Custom, _, _) if from == to => from.to_owned(),
+        (Span::Week | Span::Month | Span::Custom, _, _) => format!("{from} – {to}"),
     }
 }
 
@@ -139,9 +140,13 @@ pub(crate) fn period_with_year(span: Span, from: &str, to: &str) -> String {
     }
 }
 
-/// `week` or `month`, for a sentence.
+/// `week`, `month`, or `period`, for a sentence.
 fn span_word(r: &Recap) -> &'static str {
-    if r.period == Span::Month { "month" } else { "week" }
+    match r.period {
+        Span::Week => "week",
+        Span::Month => "month",
+        Span::Custom => "period",
+    }
 }
 
 /// How much of the period the records cover. The wide card has room to say where a month so
@@ -222,7 +227,10 @@ fn busiest(r: &Recap) -> Option<usize> {
 /// A day of the period by name: `Thu` in a week, `Thu 12` in a month.
 fn day_name(r: &Recap, day: usize) -> String {
     let weekday = DAYS[(r.first_weekday as usize + day) % 7];
-    if r.period == Span::Month { format!("{weekday} {}", day + 1) } else { weekday.to_owned() }
+    match r.period {
+        Span::Week => weekday.to_owned(),
+        Span::Month | Span::Custom => format!("{weekday} {}", day + 1),
+    }
 }
 
 /// `busiest Thu · 33h`, or in a month `busiest Thu 12 · 33h`.
@@ -723,7 +731,10 @@ fn fourth_tile(pen: &mut Pen, r: &Recap, x: i32, w: i32, closed: bool) {
 pub fn card(r: &Recap, p: &Palette, source: Source, mono: bool) -> Canvas {
     let mut pen = Pen::new(p, CARD_COLUMNS, 23, mono);
     header(&mut pen, &period_text(r.period, &r.from, &r.to), &coverage(r, source, false), p.dim);
-    if r.period == Span::Month { month_tile(&mut pen, r) } else { hours_tile(&mut pen, r) }
+    match r.period {
+        Span::Week => hours_tile(&mut pen, r),
+        Span::Month | Span::Custom => month_tile(&mut pen, r),
+    }
     let t = &r.tasks;
     let done = if t.total > 0 && t.finished == t.total { "all finished".to_owned() } else { format!("{} finished", recap::count_text(u64::from(t.finished))) };
     tile(&mut pen, 42, 18, "TASKS", &tile_count(u64::from(t.total)), t.total == 0, &done);
@@ -1080,7 +1091,10 @@ pub fn wide(r: &Recap, p: &Palette, source: Source, mono: bool) -> Canvas {
     tile(&mut pen, 30, 29, "TASKS", &tile_count(u64::from(t.total)), t.total == 0, done);
     tile(&mut pen, 60, 29, "MOST AT ONCE", &tile_count(u64::from(r.most_at_once)), r.most_at_once == 0, r.most_at_once_when.as_deref().unwrap_or(""));
     fourth_tile(&mut pen, r, 90, 30, true);
-    if r.period == Span::Month { month_grid(&mut pen, r) } else { hour_grid(&mut pen, r) }
+    match r.period {
+        Span::Week => hour_grid(&mut pen, r),
+        Span::Month | Span::Custom => month_grid(&mut pen, r),
+    }
     split_wide(&mut pen, r);
     models_wide(&mut pen, r);
     handed_wide(&mut pen, r);
@@ -1263,7 +1277,10 @@ fn bar_runs(p: &Palette, mono: bool, hours_ink: Rgb, day: usize, hours: f64, cel
 fn day_rows(p: &Palette, r: &Recap, mono: bool, hours_ink: Rgb) -> Vec<ListRow> {
     let top = busiest(r);
     let peak = top.map(|day| r.by_day[day]).unwrap_or(0.);
-    let (marks, labels) = if r.period == Span::Week { week_days(p, r, mono, hours_ink, peak, top) } else { month_days(p, r, mono, hours_ink, peak, top) };
+    let (marks, labels) = match r.period {
+        Span::Week => week_days(p, r, mono, hours_ink, peak, top),
+        Span::Month | Span::Custom => month_days(p, r, mono, hours_ink, peak, top),
+    };
     let mut rows = vec![text_row(None, marks), text_row(None, labels)];
     if let Some(text) = busiest_text(r) {
         let base = vec![painted(text, p.dim, false)];
@@ -1686,7 +1703,7 @@ mod tests {
     }
     /// A period of `days` days with nothing in it yet, for a test to fill in by hand.
     fn blank(days: usize) -> Recap {
-        Recap { days: days as u32, by_day: recap::PerDay::new(days, 0., (0, days)), by_hour: recap::PerDay::new(days, [0.; 24], (0, days)), ..Recap::default() }
+        Recap { days: days as u32, by_day: recap::PerDay::new(days, 0., (0, days)), by_hour: recap::PerDay::new(days, recap::DayHours::default(), (0, days)), ..Recap::default() }
     }
 
     fn week() -> Recap {

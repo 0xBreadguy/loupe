@@ -1398,6 +1398,7 @@ pub fn tools_prompt(report: &Tools) -> (String, String) {
         (crate::recap::Span::Week, false) => "last week",
         (crate::recap::Span::Month, true) => "this month",
         (crate::recap::Span::Month, false) => "last month",
+        (crate::recap::Span::Custom, _) => "custom range",
     };
     let title = format!("Audit & optimize slow/failing tools ({period_word})");
 
@@ -1583,6 +1584,7 @@ pub fn recap_prompt(report: &Recap) -> (String, String) {
         (crate::recap::Span::Week, false) => "last week",
         (crate::recap::Span::Month, true) => "this month",
         (crate::recap::Span::Month, false) => "last month",
+        (crate::recap::Span::Custom, _) => "custom range",
     };
     let title = format!("Optimize agent workflow from Recap ({period_word})");
 
