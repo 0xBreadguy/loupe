@@ -960,12 +960,12 @@ pub(super) fn todo_lists(
     if ids.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let narrowed = oracle.replace(
-        " ORDER BY updated_at DESC",
-        &format!(
-            " AND +rowid IN ({}) ORDER BY updated_at DESC",
-            marks(ids.len())
-        ),
+    let Some(head) = oracle.strip_suffix(" ORDER BY updated_at DESC,rowid") else {
+        return Ok(None);
+    };
+    let narrowed = format!(
+        "{head} AND +rowid IN ({}) ORDER BY updated_at DESC,rowid",
+        marks(ids.len())
     );
     let mut narrowed_args = args.to_vec();
     narrowed_args.extend(ids);

@@ -11,9 +11,10 @@ use loupe_core::{
     model::{self, Agent, Snapshot},
     product::{self, Environment},
     source::SourceError,
+    status,
     terminal,
 };
-use std::{cmp::Ordering, path::PathBuf, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
 /// Consistent label used everywhere in the tray for opening the interactive dashboard.
 pub const OPEN_DASHBOARD_LABEL: &str = "Open the dashboard";
@@ -242,13 +243,8 @@ impl TrayStatus {
                     .map(AsRef::as_ref)
                     .filter(|a| model::running(a))
                     .collect();
-                let newest = |a: &&Agent, b: &&Agent| {
-                    started_ms(b)
-                        .partial_cmp(&started_ms(a))
-                        .unwrap_or(Ordering::Equal)
-                };
-                waiting.sort_by(newest);
-                live.sort_by(newest);
+                waiting.sort_by(|a, b| status::cmp_agents(a, b));
+                live.sort_by(|a, b| status::cmp_agents(a, b));
 
                 let total_waiting = waiting.len();
                 let total_running = live.len();
@@ -362,10 +358,6 @@ fn counts(snap: &Snapshot) -> (usize, usize) {
         }
     }
     (waiting, running)
-}
-
-fn started_ms(a: &Agent) -> f64 {
-    model::ms(a.started.as_deref()).unwrap_or(0.0)
 }
 
 /// Escape `&` as `&&` so Win32 menu rendering never treats ampersands as underline mnemonics.
@@ -594,5 +586,30 @@ mod tests {
         let card_db = status.card(now, false, Some("env-1"));
         assert!(card_db.needs_you[0].link.is_none());
         assert!(card_db.running[0].link.is_none());
+    }
+
+    #[test]
+    fn card_tie_breaks_equal_start_times_by_id_across_permutations() {
+        let now = 1_794_484_800_000.0;
+        let same = Some("2026-11-12T12:00:00Z");
+        let mut agents: Vec<Arc<Agent>> = ["r09", "r02", "r07", "r01", "r05", "r08", "r03", "r06", "r04"]
+            .into_iter()
+            .map(|id| agent(id, id, "running", same))
+            .collect();
+        let expected = vec!["r01", "r02", "r03", "r04", "r05", "r06", "r07", "r08"];
+        let first = TrayStatus::Ready(Snapshot { agents: agents.clone(), ..Snapshot::default() })
+            .card(now, false, None);
+        agents.reverse();
+        let reversed = TrayStatus::Ready(Snapshot { agents, ..Snapshot::default() })
+            .card(now, false, None);
+        fn titles(c: &CardModel) -> Vec<&str> {
+            c.running
+                .iter()
+                .map(|r| r.label.split('\t').next().unwrap())
+                .collect()
+        }
+        assert_eq!(titles(&first), expected);
+        assert_eq!(titles(&reversed), expected);
+        assert_eq!(first.more, 1);
     }
 }

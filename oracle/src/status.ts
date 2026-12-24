@@ -29,7 +29,16 @@ const FAILED_WINDOW_MS = 10 * 60_000
 export function status(snap: Snapshot, now = Date.now()): Status {
   const waiting = snap.agents.filter(needsYou)
   const live = snap.agents.filter(isRunning)
-  const newest = (a: { started: string | null }, b: { started: string | null }) => (ms(b.started) ?? 0) - (ms(a.started) ?? 0)
+  const newest = (a: { id: string; started: string | null }, b: { id: string; started: string | null }) => {
+    const sa = ms(a.started)
+    const sb = ms(b.started)
+    if (sa !== sb) {
+      if (sa === null) return 1
+      if (sb === null) return -1
+      return sb - sa
+    }
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+  }
   const failed = snap.agents.reduce((n, a) => n + a.events.filter((e) => e.failed && e.t >= now - FAILED_WINDOW_MS).length, 0)
   const agents = [...waiting.sort(newest), ...live.sort(newest)].slice(0, 8).map((a) => {
     const { usedTokens: used, maxTokens: max } = a.context

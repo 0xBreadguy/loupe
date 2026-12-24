@@ -14,7 +14,9 @@ The short list is in the [README](../README.md). This is the long one.
   is an Omarchy `colors.toml` plus a few optional keys. See [themes](themes.md).
 
 - **Big numbers up top:** active agents, agents waiting on you, tool calls per
-  minute, peak context, tokens today, failed calls. Tokens today come from
+  minute, peak context, tokens today, failed calls. The ACTIVE tile shows one
+  mark per running agent from oldest started to newest (with equal or missing
+  start times broken by id). Tokens today come from
   Omarchy's usage records. Without them, they're the input and output tokens of
   the T3 turns that finished today, counted the way Recap counts them, and the
   tile says `from T3 turns`. Only numbers worth a look

@@ -189,6 +189,18 @@ fn scope_name(scope: &str) -> &str {
         _ => "all threads",
     }
 }
+/// Product-defined ordering for the ACTIVE tile: oldest `started` first
+/// (missing or unparseable timestamps last), with equal start times broken by `id` ASC.
+pub fn cmp_active_agents(a: &Agent, b: &Agent) -> std::cmp::Ordering {
+    match (model::ms(a.started.as_deref()), model::ms(b.started.as_deref())) {
+        (Some(a_ms), Some(b_ms)) => a_ms.partial_cmp(&b_ms).unwrap_or(std::cmp::Ordering::Equal),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+    .then_with(|| a.id.cmp(&b.id))
+}
+
 fn status(a: &Agent, pc: Option<&model::Pace>, s: &State, p: &Palette) -> (char, u32) {
     if model::needs_you(a) {
         return (
@@ -787,8 +799,10 @@ fn draw_kpis(
                     shown += 1;
                 }
                 let reserved = words(shown);
+                let mut active = running.clone();
+                active.sort_by(|a, b| cmp_active_agents(a, b));
                 let mut col = 0;
-                for a in &running {
+                for a in &active {
                     if col + 2 > sw - reserved {
                         break;
                     }
@@ -1588,5 +1602,95 @@ pub fn window_length(label: &str) -> Option<f64> {
         Some(2_592_000_000.)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Agent, Item, Snapshot, State};
+    use crate::ui::draw_grid;
+    use std::sync::Arc;
+
+    #[test]
+    fn active_tile_orders_by_started_asc_id_asc_across_permutations_and_narrow_width() {
+        let now = model::ms(Some("2026-11-12T12:00:00.000Z")).unwrap();
+        let make = |id: &str, status: &str, started: Option<&str>, updated: Option<&str>| {
+            let mut a = Agent {
+                id: id.into(),
+                kind: "thread".into(),
+                title: id.into(),
+                status: status.into(),
+                started: started.map(str::to_owned),
+                ..Agent::default()
+            };
+            if let Some(u) = updated {
+                a.now = Some(Item {
+                    kind: "command_execution".into(),
+                    status: "running".into(),
+                    updated_at: u.into(),
+                    started_at: Some(u.into()),
+                    ..Item::default()
+                });
+            }
+            Arc::new(a)
+        };
+        // Mix of active working (◉ in calm), queued (◔), quiet (◌), tied timestamps,
+        // missing timestamps, and enough running agents to overflow a narrow tile.
+        let base = vec![
+            make("a-oldest-work", "running", Some("2026-11-12T11:00:00.000Z"), Some("2026-11-12T11:59:50.000Z")),
+            make("b-queued", "queued", Some("2026-11-12T11:05:00.000Z"), None),
+            make("c-tie-1-work", "running", Some("2026-11-12T11:10:00.000Z"), Some("2026-11-12T11:59:50.000Z")),
+            make("c-tie-2-queued", "queued", Some("2026-11-12T11:10:00.000Z"), None),
+            make("d-quiet", "running", Some("2026-11-12T11:15:00.000Z"), None),
+            make("e-work", "running", Some("2026-11-12T11:20:00.000Z"), Some("2026-11-12T11:59:50.000Z")),
+            make("f-queued", "queued", Some("2026-11-12T11:25:00.000Z"), None),
+            make("g-work", "running", Some("2026-11-12T11:30:00.000Z"), Some("2026-11-12T11:59:50.000Z")),
+            make("h-queued", "queued", Some("2026-11-12T11:35:00.000Z"), None),
+            make("m-missing-1-queued", "queued", None, None),
+            make("m-missing-2-work", "running", None, Some("2026-11-12T11:59:50.000Z")),
+            make("m-missing-3-bad", "queued", Some("not-a-date"), None),
+        ];
+
+        let palette = Palette::fallback();
+        let active_strip = |agents: Vec<Arc<Agent>>, w: usize, h: usize| -> String {
+            let mut state = State::new(Snapshot {
+                agents,
+                at: now,
+                path: String::new(),
+            });
+            state.now = now;
+            state.calm = true;
+            state.boot_at = 0.0;
+            let (canvas, _) = draw_grid(&state, w, h, &palette);
+            let (_, tw) = tile_grid(w as i32, 6);
+            // At h < 30, big=false -> rows=1, gap=0, strip row is y=1+1+0+1=3; at h>=30, rows=3, gap=1 -> y=6.
+            let sy = if h < 30 { 3 } else { 6 };
+            canvas.row_text(sy).chars().take(tw as usize).collect()
+        };
+
+        // Wide enough for all 12 marks + "1 stalled" (12*2 + 10 = 34 <= sw): w=240 gives tw=39, sw=36.
+        let wide_expected = "  ◉ ◔ ◉ ◔ ◌ ◉ ◔ ◉ ◔ ◔ ◉ ◔ 1 stalled ";
+        let wide_orig = active_strip(base.clone(), 240, 35);
+        assert_eq!(wide_orig.trim(), wide_expected.trim(), "wide: {wide_orig:?}");
+
+        // Narrow tile: w=60, h=24 -> count=3, tw=19, sw=16. "1 stalled" reserves 10 cols,
+        // leaving 6 cols (3 marks): only the 3 oldest agents fit on the left.
+        let narrow_orig = active_strip(base.clone(), 60, 24);
+        assert_eq!(narrow_orig.trim(), "◉ ◔ ◉ 1 stalled", "narrow: {narrow_orig:?}");
+
+        // Permuted snapshot orders must render identically at both wide and narrow widths.
+        let mut rev = base.clone();
+        rev.reverse();
+        let mut rot = base.clone();
+        rot.rotate_left(5);
+        let mut interleaved = Vec::with_capacity(base.len());
+        for i in (0..base.len()).step_by(2).chain((1..base.len()).step_by(2)) {
+            interleaved.push(base[i].clone());
+        }
+        for perm in [rev, rot, interleaved] {
+            assert_eq!(active_strip(perm.clone(), 240, 35), wide_orig);
+            assert_eq!(active_strip(perm, 60, 24), narrow_orig);
+        }
     }
 }
