@@ -5,13 +5,15 @@
 //! original rejects `--recap` as it rejects the theme options.
 //!
 //! The reader is read-only and narrow. It selects identifiers, timestamps, statuses, counts,
-//! token and line numbers, and model names. It never selects a prompt, a reply, a result, a
-//! failure message, a title, a file path or a command line. Each query below says why it
+//! token and line numbers, and model names, plus opt-in project titles (never paths) when
+//! `--by-project` is requested. It never selects a prompt, a reply, a result, a failure
+//! message, a thread title, a file path or a command line. Each query below says why it
 //! reads what it reads.
 use crate::{
     anatomy,
     fanout,
     platform::LocalTime,
+    projects::{self, ProjectKey, ProjectMode},
     skim,
     source::SourceError,
     terminal::{self, ProviderFamily},
@@ -430,6 +432,7 @@ struct Ask {
 
 #[derive(Clone, Debug)]
 struct Handoff {
+    thread: String,
     run: Option<String>,
     native: bool,
     model: String,
@@ -471,6 +474,8 @@ pub struct Facts {
     first_record: Option<f64>,
     /// All working runs for link threads, including runs outside the period.
     working: HashMap<String, Vec<(f64, f64)>>,
+    /// Opt-in project titles from `projection_projects` (populated only under `--by-project`).
+    project_titles: Option<BTreeMap<String, String>>,
 }
 
 fn source_error(path: &Path, kind: &'static str, detail: impl Into<String>) -> SourceError {
@@ -495,8 +500,13 @@ pub fn open(path: &Path) -> Result<Connection, SourceError> {
 
 /// Read a period from an open database, in one read transaction that is always ended.
 pub fn read_from(db: &Connection, path: &Path, period: &Period) -> Result<Facts, SourceError> {
+    read_from_with(db, path, period, ProjectMode::Global)
+}
+
+/// Read a period from an open database, optionally including opt-in project titles.
+pub fn read_from_with(db: &Connection, path: &Path, period: &Period, projects: ProjectMode) -> Result<Facts, SourceError> {
     let times = TimeQuery::configured();
-    read_in_transaction(db, path, || read(db, period, |facts| read_items(db, facts, period.now, times)))
+    read_in_transaction(db, path, || read_with_projects(db, period, projects, |facts| read_items(db, facts, period.now, times)))
 }
 
 /// End the read transaction even when one of its queries fails.
@@ -556,7 +566,19 @@ fn card(r: &rusqlite::Row<'_>, now: f64) -> rusqlite::Result<Option<Ask>> {
 }
 
 /// Read the live period records around the supplied per-run item pass.
+#[cfg(test)]
 fn read(db: &Connection, period: &Period, item_pass: impl FnOnce(&mut Facts) -> rusqlite::Result<()>) -> rusqlite::Result<Facts> {
+    read_with_projects(db, period, ProjectMode::Global, item_pass)
+}
+
+/// Read the live period records around the supplied per-run item pass, optionally loading
+/// sanitized project titles from `projection_projects` when `--by-project` is requested.
+fn read_with_projects(
+    db: &Connection,
+    period: &Period,
+    projects: ProjectMode,
+    item_pass: impl FnOnce(&mut Facts) -> rusqlite::Result<()>,
+) -> rusqlite::Result<Facts> {
     let (from, to) = (iso(period.start()), iso(period.until()));
     let stamp = |v: Option<String>| v.as_deref().and_then(ms);
     let mut facts = Facts::default();
@@ -731,18 +753,19 @@ fn read(db: &Connection, period: &Period, item_pass: impl FnOnce(&mut Facts) -> 
         };
         let (started, completed) = (column("started_at", "startedAt")?, column("completed_at", "completedAt")?);
         let mut q = prepare(db, &format!(
-            "SELECT json_extract(payload_json,'$.runId'), json_extract(payload_json,'$.origin'), json_extract(payload_json,'$.status'),
+            "SELECT thread_id, json_extract(payload_json,'$.runId'), json_extract(payload_json,'$.origin'), json_extract(payload_json,'$.status'),
                     coalesce(json_extract(payload_json,'$.modelSelection.model'), json_extract(payload_json,'$.model')), {started}, {completed}
              FROM {P}subagents WHERE {started} < ?2 AND ({completed} IS NULL OR {completed} >= ?1)"
         ))?;
         let rows = q.query_map(params![from, to], |r| {
             Ok(Handoff {
-                run: r.get(0)?,
-                native: r.get::<_, Option<String>>(1)?.as_deref() == Some("provider_native"),
-                status: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                model: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                started: stamp(r.get(4)?),
-                completed: stamp(r.get(5)?),
+                thread: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                run: r.get(1)?,
+                native: r.get::<_, Option<String>>(2)?.as_deref() == Some("provider_native"),
+                status: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                model: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                started: stamp(r.get(5)?),
+                completed: stamp(r.get(6)?),
             })
         })?;
         for row in rows {
@@ -811,6 +834,9 @@ fn read(db: &Connection, period: &Period, item_pass: impl FnOnce(&mut Facts) -> 
         for row in rows {
             facts.pulls.push(row?);
         }
+    }
+    if projects.is_by_project() {
+        facts.project_titles = Some(projects::read_titles_with(db, prepare)?);
     }
     let _ = index;
     Ok(facts)
@@ -1479,6 +1505,55 @@ pub struct Recap {
     pub commands: u32,
     pub commands_failed: u32,
     pub findings: Vec<Finding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_project: Option<Vec<ProjectRecap>>,
+}
+
+/// Per-project breakdown entry emitted in `--recap --json --by-project`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ProjectRecap {
+    pub project_id: Option<String>,
+    pub title: Option<String>,
+    pub hours: f64,
+    pub split: Split,
+    pub runs: u32,
+    pub threads: u32,
+    pub tasks: Tasks,
+    pub models: Vec<Model>,
+    pub lines_added: u64,
+    pub lines_removed: u64,
+    pub file_changes: u64,
+    pub runs_changing_files: u32,
+    pub handed: Handed,
+    pub asks: Asks,
+    pub tokens: Tokens,
+    pub compactions: u32,
+    pub turns_past_90: u32,
+    pub tool_calls: u32,
+    pub closed_together: u32,
+    pub commands: u32,
+    pub commands_failed: u32,
+}
+
+impl ProjectRecap {
+    fn has_activity(&self) -> bool {
+        self.hours > 0.
+            || self.runs > 0
+            || self.threads > 0
+            || self.tasks.total > 0
+            || self.handed.count > 0
+            || self.asks.count > 0
+            || self.asks.hours > 0.
+            || self.tokens.reported
+            || !self.tokens.left_out.is_empty()
+            || self.turns_past_90 > 0
+            || self.compactions > 0
+            || self.tool_calls > 0
+            || self.commands > 0
+            || self.lines_added > 0
+            || self.lines_removed > 0
+            || self.file_changes > 0
+    }
 }
 
 impl Recap {
@@ -1531,16 +1606,16 @@ fn outside(spans: &[(f64, f64)], cover: &[(f64, f64)], lo: f64, hi: f64) -> Vec<
 /// time, so a day with 25 hours in it can hold 25. An hour's number is agents on average:
 /// the time in that hour on the clock over the time the hour lasted that day, so one agent
 /// all day is 1 in every hour, the hour that comes twice when clocks go back included.
-fn spread(recap: &mut Recap, period: &Period, a: f64, b: f64) {
+fn spread_into(by_day: &mut PerDay<f64>, by_hour: &mut PerDay<[f32; 24]>, period: &Period, a: f64, b: f64) {
     for (day, bounds) in period.days.windows(2).enumerate() {
         if b.min(bounds[1]) - a.max(bounds[0]) <= 0. {
             continue;
         }
-        recap.by_day[day] += (b.min(bounds[1]) - a.max(bounds[0])) / HOUR;
+        by_day[day] += (b.min(bounds[1]) - a.max(bounds[0])) / HOUR;
         for &(from, to, hour, lasted) in &period.hours[day] {
             let part = b.min(to) - a.max(from);
             if part > 0. {
-                recap.by_hour[day][hour] += (part / lasted) as f32;
+                by_hour[day][hour] += (part / lasted) as f32;
             }
         }
     }
@@ -1641,34 +1716,83 @@ pub fn lines_text(sign: char, n: u64) -> String {
     }
 }
 
-pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Recap {
+struct ScopeFacts<'a> {
+    runs: &'a [&'a Run],
+    asks: &'a [&'a Ask],
+    handoffs: &'a [&'a Handoff],
+    turns: &'a [&'a Turn],
+    threads: &'a HashMap<String, (String, bool)>,
+    working: &'a HashMap<String, Vec<(f64, f64)>>,
+}
+
+struct GlobalExtras<'a> {
+    by_day: PerDay<f64>,
+    by_hour: PerDay<[f32; 24]>,
+    edges: Vec<(f64, i64)>,
+    projects: HashSet<&'a str>,
+}
+
+#[derive(Default)]
+struct ScopeSummary {
+    hours: f64,
+    split: Split,
+    runs: u32,
+    threads: u32,
+    tasks: Tasks,
+    models: Vec<Model>,
+    lines_added: u64,
+    lines_removed: u64,
+    file_changes: u64,
+    runs_changing_files: u32,
+    handed: Handed,
+    asks: Asks,
+    tokens: Tokens,
+    compactions: u32,
+    turns_past_90: u32,
+    tool_calls: u32,
+    closed_together: u32,
+    commands: u32,
+    commands_failed: u32,
+}
+
+impl ScopeSummary {
+    fn into_project(self, project_id: Option<String>, title: Option<String>) -> ProjectRecap {
+        ProjectRecap {
+            project_id,
+            title,
+            hours: self.hours,
+            split: self.split,
+            runs: self.runs,
+            threads: self.threads,
+            tasks: self.tasks,
+            models: self.models,
+            lines_added: self.lines_added,
+            lines_removed: self.lines_removed,
+            file_changes: self.file_changes,
+            runs_changing_files: self.runs_changing_files,
+            handed: self.handed,
+            asks: self.asks,
+            tokens: self.tokens,
+            compactions: self.compactions,
+            turns_past_90: self.turns_past_90,
+            tool_calls: self.tool_calls,
+            closed_together: self.closed_together,
+            commands: self.commands,
+            commands_failed: self.commands_failed,
+        }
+    }
+}
+
+/// Shared summarization engine used for both the global Recap and each per-project bucket,
+/// keeping global and per-project math identical.
+fn summarize_scope<'a>(
+    scope: &ScopeFacts<'a>,
+    period: &Period,
+    mut global: Option<&mut GlobalExtras<'a>>,
+) -> ScopeSummary {
     let (lo, hi) = (period.start(), period.until());
-    let elapsed = period.days.windows(2).filter(|d| d[0] < hi).count() as u32;
-    let recorded = match facts.first_record {
-        Some(first) => period.days.windows(2).filter(|d| d[0] < hi && d[1] > first).count() as u32,
-        None => 0,
-    };
-    let length = period.len();
-    let first_recorded = match facts.first_record {
-        Some(first) => period.days.windows(2).position(|d| d[1] > first).unwrap_or(length),
-        None => length,
-    };
-    let known = (first_recorded, elapsed as usize);
-    let mut recap = Recap {
-        period: period.span,
-        from: date(local, period.start()),
-        to: date(local, period.last_day()),
-        so_far: period.so_far,
-        days_recorded: recorded,
-        days_elapsed: elapsed,
-        days: length as u32,
-        first_weekday: weekday(&at(local, (period.start() / 1000.).floor() as i64)) as u32,
-        first_recorded_day: first_recorded as u32,
-        by_day: PerDay::new(length, 0., known),
-        by_hour: PerDay::new(length, [0.; 24], known),
-        ..Recap::default()
-    };
-    let by_id: HashMap<&str, &Run> = facts.runs.iter().map(|r| (r.id.as_str(), r)).collect();
+    let mut out = ScopeSummary::default();
+    let by_id: HashMap<&str, &Run> = scope.runs.iter().map(|r| (r.id.as_str(), *r)).collect();
 
     // When each run was open, clipped to the period. A run still going is open until now.
     let open = |r: &Run| -> Option<(f64, f64)> {
@@ -1683,13 +1807,13 @@ pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Recap {
     let mut open_by_thread: HashMap<&str, Vec<(f64, f64)>> = HashMap::new();
     let mut native_by_run: HashMap<&str, Vec<(f64, f64)>> = HashMap::new();
     let mut answered = vec![];
-    let mut working = facts.working.clone();
-    for run in &facts.runs {
+    let mut working = scope.working.clone();
+    for run in scope.runs {
         if let Some(a) = run.started {
             working.entry(run.thread.clone()).or_default().push((a, run.completed.unwrap_or(period.now)));
         }
     }
-    for ask in &facts.asks {
+    for ask in scope.asks {
         let record = ask.record.unwrap_or(anatomy::Ask {
             kind: anatomy::AskKind::Approval,
             start: ask.asked,
@@ -1704,13 +1828,13 @@ pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Recap {
             answered_by_thread.entry(ask.thread.as_str()).or_default().extend_from_slice(&pieces);
         }
         if ask.asked >= lo && ask.asked < hi && !pieces.is_empty() {
-            recap.asks.count += 1;
+            out.asks.count += 1;
             if ended {
                 answered.push(pieces.iter().map(|(a, b)| b - a).sum::<f64>());
             }
         }
     }
-    for h in &facts.handoffs {
+    for h in scope.handoffs {
         if let (true, Some(run), Some(a)) = (h.native, &h.run, h.started) {
             native_by_run.entry(run.as_str()).or_default().push((a, h.completed.unwrap_or(period.now)));
         }
@@ -1718,10 +1842,9 @@ pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Recap {
 
     // Hours, their three-way split, the shape of the week, and the most agents at once.
     let (mut run_ms, mut tool_ms) = (0., 0.);
-    let mut edges = vec![];
     let mut models: BTreeMap<String, (f64, u32, f64, bool, String)> = BTreeMap::new();
     let mut provider_ms: HashMap<&str, f64> = HashMap::new();
-    let (mut threads, mut projects) = (HashSet::new(), HashSet::new());
+    let mut threads = HashSet::new();
     // Calls a provider marked finished all at once, when the run ended, have no end of their
     // own: taken as recorded, a run whose calls were closed that way is tool time from its
     // first call on. The rule that finds them is shared with Trace and Tools
@@ -1730,7 +1853,7 @@ pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Recap {
     // its place, since nothing records when it really ended; the time falls to the model's
     // part, and the tools' part can only be too small.
     let mut calls_by_thread: BTreeMap<&str, Vec<(usize, usize)>> = BTreeMap::new();
-    for (r, run) in facts.runs.iter().enumerate() {
+    for (r, run) in scope.runs.iter().enumerate() {
         if open(run).is_none() {
             continue;
         }
@@ -1740,17 +1863,17 @@ pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Recap {
     }
     let mut together: HashSet<(usize, usize)> = HashSet::new();
     for places in calls_by_thread.values() {
-        let calls: Vec<(f64, Option<f64>)> = places.iter().map(|&(r, c)| (facts.runs[r].tools[c].0, Some(facts.runs[r].tools[c].1))).collect();
+        let calls: Vec<(f64, Option<f64>)> = places.iter().map(|&(r, c)| (scope.runs[r].tools[c].0, Some(scope.runs[r].tools[c].1))).collect();
         for (place, closed) in places.iter().zip(anatomy::closed_together(&calls)) {
             if closed {
                 together.insert(*place);
             }
         }
     }
-    recap.closed_together = together.len() as u32;
-    for (r, run) in facts.runs.iter().enumerate() {
+    out.closed_together = together.len() as u32;
+    for (r, run) in scope.runs.iter().enumerate() {
         let Some((a, b)) = open(run) else { continue };
-        recap.runs += 1;
+        out.runs += 1;
         run_ms += b - a;
         open_by_thread.entry(run.thread.as_str()).or_default().push((a, b));
         let asked = asks_by_thread.get(run.thread.as_str()).cloned().unwrap_or_default();
@@ -1758,25 +1881,27 @@ pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Recap {
         busy.extend(native_by_run.get(run.id.as_str()).into_iter().flatten().copied());
         let parts = anatomy::split(a, b, &busy, &asked);
         tool_ms += union(&parts.tools, a, b);
-        edges.push((a, 1));
-        edges.push((b, -1));
-        spread(&mut recap, period, a, b);
+        if let Some(extras) = global.as_deref_mut() {
+            extras.edges.push((a, 1));
+            extras.edges.push((b, -1));
+            spread_into(&mut extras.by_day, &mut extras.by_hour, period, a, b);
+            if let Some((project, _)) = scope.threads.get(&run.thread) {
+                extras.projects.insert(project.as_str());
+            }
+        }
         let entry = models.entry(run.model.clone()).or_insert((0., 0, 0., false, run.provider.clone()));
         entry.0 += b - a;
         entry.1 += 1;
         *provider_ms.entry(run.provider.as_str()).or_default() += b - a;
         threads.insert(run.thread.as_str());
-        if let Some((project, _)) = facts.threads.get(&run.thread) {
-            projects.insert(project.as_str());
-        }
-        recap.tool_calls += run.calls;
-        recap.commands += run.commands;
-        recap.commands_failed += run.commands_failed;
-        recap.compactions += run.compactions;
-        recap.lines_added += run.added;
-        recap.lines_removed += run.removed;
-        recap.file_changes += run.files;
-        recap.runs_changing_files += u32::from(run.files > 0);
+        out.tool_calls += run.calls;
+        out.commands += run.commands;
+        out.commands_failed += run.commands_failed;
+        out.compactions += run.compactions;
+        out.lines_added += run.added;
+        out.lines_removed += run.removed;
+        out.file_changes += run.files;
+        out.runs_changing_files += u32::from(run.files > 0);
     }
     // A thread's own waiting instants count once even if two of its runs overlap.
     let mut wait_in_runs = 0.;
@@ -1795,53 +1920,30 @@ pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Recap {
     for (thread, asked) in &answered_by_thread {
         for (a, b) in outside(asked, open_by_thread.get(thread).map_or(&[][..], Vec::as_slice), lo, hi) {
             wait_after_runs += b - a;
-            spread(&mut recap, period, a, b);
-            edges.push((a, 1));
-            edges.push((b, -1));
+            if let Some(extras) = global.as_deref_mut() {
+                spread_into(&mut extras.by_day, &mut extras.by_hour, period, a, b);
+                extras.edges.push((a, 1));
+                extras.edges.push((b, -1));
+            }
         }
     }
     let waiting = wait_in_runs + wait_after_runs;
-    recap.asks.hours = waiting / HOUR;
-    recap.split = Split { tools: tool_ms / HOUR, model: (run_ms - wait_in_runs - tool_ms).max(0.) / HOUR, waiting: waiting / HOUR };
-    recap.hours = recap.split.tools + recap.split.model + recap.split.waiting;
-    recap.threads = threads.len() as u32;
-    recap.projects = projects.len() as u32;
-    edges.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
-    let mut live = 0i64;
-    for (when, step) in edges {
-        live += step;
-        if live > i64::from(recap.most_at_once) {
-            recap.most_at_once = live as u32;
-            recap.most_at_once_at = Some(when);
-        }
-    }
-    recap.most_at_once_when = recap.most_at_once_at.map(|when| {
-        let t = at(local, (when / 1000.).floor() as i64);
-        let day = DAYS[weekday(&t) as usize];
-        match period.span {
-            Span::Week => format!("{day} {:02}:{:02}", t.hour, t.minute),
-            Span::Month => format!("{day} {}, {:02}:{:02}", t.day, t.hour, t.minute),
-        }
-    });
-    let mut active: Vec<f64> = recap.by_day.iter().copied().filter(|hours| *hours > 0.).collect();
-    active.sort_by(f64::total_cmp);
-    recap.days_active = active.len() as u32;
-    recap.typical_day = (!active.is_empty()).then(|| {
-        let mid = active.len() / 2;
-        if active.len() % 2 == 1 { active[mid] } else { (active[mid - 1] + active[mid]) / 2. }
-    });
+    out.asks.hours = waiting / HOUR;
+    out.split = Split { tools: tool_ms / HOUR, model: (run_ms - wait_in_runs - tool_ms).max(0.) / HOUR, waiting: waiting / HOUR };
+    out.hours = out.split.tools + out.split.model + out.split.waiting;
+    out.threads = threads.len() as u32;
     answered.sort_by(f64::total_cmp);
     if !answered.is_empty() {
         let mid = answered.len() / 2;
-        recap.asks.typical_ms = Some(if answered.len() % 2 == 1 { answered[mid] } else { (answered[mid - 1] + answered[mid]) / 2. });
-        recap.asks.longest_ms = answered.last().copied();
+        out.asks.typical_ms = Some(if answered.len() % 2 == 1 { answered[mid] } else { (answered[mid - 1] + answered[mid]) / 2. });
+        out.asks.longest_ms = answered.last().copied();
     }
 
     // Tasks: a run someone asked for in the period. A continuation is part of an earlier task.
-    for run in facts.runs.iter().filter(|r| !r.continuation && r.requested >= lo && r.requested < hi) {
-        let t = &mut recap.tasks;
+    for run in scope.runs.iter().copied().filter(|r| !r.continuation && r.requested >= lo && r.requested < hi) {
+        let t = &mut out.tasks;
         t.total += 1;
-        let delegate = facts.threads.get(&run.thread).is_some_and(|(_, d)| *d);
+        let delegate = scope.threads.get(&run.thread).is_some_and(|(_, d)| *d);
         match run.created_by {
             Some(true) => {
                 t.from_you += 1;
@@ -1878,11 +1980,11 @@ pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Recap {
     // Tokens, by the run each turn belongs to: a thread's runs follow one another, so a turn
     // belongs to the run that was open when it finished.
     let mut runs_by_thread: HashMap<&str, Vec<&Run>> = HashMap::new();
-    for run in &facts.runs {
+    for &run in scope.runs {
         runs_by_thread.entry(run.thread.as_str()).or_default().push(run);
     }
     let mut silent: HashMap<&str, bool> = HashMap::new();
-    for turn in &facts.turns {
+    for turn in scope.turns {
         let run = runs_by_thread.get(turn.thread.as_str()).and_then(|runs| {
             runs.iter().find(|r| r.started.is_some_and(|a| a <= turn.completed) && r.completed.is_none_or(|b| turn.completed <= b + 5000.))
         });
@@ -1896,19 +1998,19 @@ pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Recap {
             }
         }
         if reports {
-            recap.tokens.reported = true;
-            recap.tokens.input += turn.input.unwrap_or(0.);
-            recap.tokens.output += turn.output.unwrap_or(0.);
-            recap.tokens.cached += turn.cached.unwrap_or(0.);
+            out.tokens.reported = true;
+            out.tokens.input += turn.input.unwrap_or(0.);
+            out.tokens.output += turn.output.unwrap_or(0.);
+            out.tokens.cached += turn.cached.unwrap_or(0.);
         }
         if let (Some(used), Some(max)) = (turn.used, turn.max) {
-            recap.turns_past_90 += u32::from(max > 0. && used / max > 0.9);
+            out.turns_past_90 += u32::from(max > 0. && used / max > 0.9);
         }
     }
     let mut left_out: Vec<(String, f64)> =
         silent.iter().filter(|(_, quiet)| **quiet).map(|(p, _)| (provider_label(p), provider_ms.get(p).copied().unwrap_or(0.) / HOUR)).collect();
     left_out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    recap.tokens.left_out = left_out;
+    out.tokens.left_out = left_out;
 
     let mut rows: Vec<Model> = models
         .into_iter()
@@ -1921,15 +2023,15 @@ pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Recap {
         })
         .collect();
     rows.sort_by(|a, b| b.hours.total_cmp(&a.hours).then(a.name.cmp(&b.name)));
-    recap.models = rows;
+    out.models = rows;
 
     // Handed to agents: delegations that started in the period.
     let mut pairs: BTreeMap<(String, String), u32> = BTreeMap::new();
-    for h in &facts.handoffs {
+    for h in scope.handoffs {
         let Some(a) = h.started.filter(|a| *a >= lo && *a < hi) else { continue };
-        recap.handed.count += 1;
-        recap.handed.hours += (h.completed.unwrap_or(period.now).min(hi) - a).max(0.) / HOUR;
-        recap.handed.failed += u32::from(matches!(h.status.as_str(), "failed" | "interrupted" | "cancelled"));
+        out.handed.count += 1;
+        out.handed.hours += (h.completed.unwrap_or(period.now).min(hi) - a).max(0.) / HOUR;
+        out.handed.failed += u32::from(matches!(h.status.as_str(), "failed" | "interrupted" | "cancelled"));
         if let Some(parent) = h.run.as_deref().and_then(|id| by_id.get(id)) {
             *pairs.entry((terminal::short_model(&parent.model), terminal::short_model(&h.model))).or_default() += 1;
         }
@@ -1937,7 +2039,104 @@ pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Recap {
     let mut pairs: Vec<(String, String, u32)> = pairs.into_iter().map(|((from, to), n)| (from, to, n)).collect();
     pairs.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
     pairs.truncate(3);
-    recap.handed.pairs = pairs;
+    out.handed.pairs = pairs;
+
+    out
+}
+
+pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Recap {
+    let (lo, hi) = (period.start(), period.until());
+    let elapsed = period.days.windows(2).filter(|d| d[0] < hi).count() as u32;
+    let recorded = match facts.first_record {
+        Some(first) => period.days.windows(2).filter(|d| d[0] < hi && d[1] > first).count() as u32,
+        None => 0,
+    };
+    let length = period.len();
+    let first_recorded = match facts.first_record {
+        Some(first) => period.days.windows(2).position(|d| d[1] > first).unwrap_or(length),
+        None => length,
+    };
+    let known = (first_recorded, elapsed as usize);
+    let runs: Vec<&Run> = facts.runs.iter().collect();
+    let asks: Vec<&Ask> = facts.asks.iter().collect();
+    let handoffs: Vec<&Handoff> = facts.handoffs.iter().collect();
+    let turns: Vec<&Turn> = facts.turns.iter().collect();
+    let mut extras = GlobalExtras {
+        by_day: PerDay::new(length, 0., known),
+        by_hour: PerDay::new(length, [0.; 24], known),
+        edges: vec![],
+        projects: HashSet::new(),
+    };
+    let summary = summarize_scope(
+        &ScopeFacts {
+            runs: &runs,
+            asks: &asks,
+            handoffs: &handoffs,
+            turns: &turns,
+            threads: &facts.threads,
+            working: &facts.working,
+        },
+        period,
+        Some(&mut extras),
+    );
+    let mut recap = Recap {
+        period: period.span,
+        from: date(local, period.start()),
+        to: date(local, period.last_day()),
+        so_far: period.so_far,
+        days_recorded: recorded,
+        days_elapsed: elapsed,
+        days: length as u32,
+        first_weekday: weekday(&at(local, (period.start() / 1000.).floor() as i64)) as u32,
+        first_recorded_day: first_recorded as u32,
+        hours: summary.hours,
+        split: summary.split,
+        by_day: extras.by_day,
+        by_hour: extras.by_hour,
+        runs: summary.runs,
+        threads: summary.threads,
+        projects: extras.projects.len() as u32,
+        tasks: summary.tasks,
+        models: summary.models,
+        lines_added: summary.lines_added,
+        lines_removed: summary.lines_removed,
+        file_changes: summary.file_changes,
+        runs_changing_files: summary.runs_changing_files,
+        handed: summary.handed,
+        asks: summary.asks,
+        tokens: summary.tokens,
+        compactions: summary.compactions,
+        turns_past_90: summary.turns_past_90,
+        tool_calls: summary.tool_calls,
+        closed_together: summary.closed_together,
+        commands: summary.commands,
+        commands_failed: summary.commands_failed,
+        ..Recap::default()
+    };
+    extras.edges.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+    let mut live = 0i64;
+    for (when, step) in extras.edges {
+        live += step;
+        if live > i64::from(recap.most_at_once) {
+            recap.most_at_once = live as u32;
+            recap.most_at_once_at = Some(when);
+        }
+    }
+    recap.most_at_once_when = recap.most_at_once_at.map(|when| {
+        let t = at(local, (when / 1000.).floor() as i64);
+        let day = DAYS[weekday(&t) as usize];
+        match period.span {
+            Span::Week => format!("{day} {:02}:{:02}", t.hour, t.minute),
+            Span::Month => format!("{day} {}, {:02}:{:02}", t.day, t.hour, t.minute),
+        }
+    });
+    let mut active: Vec<f64> = recap.by_day.iter().copied().filter(|hours| *hours > 0.).collect();
+    active.sort_by(f64::total_cmp);
+    recap.days_active = active.len() as u32;
+    recap.typical_day = (!active.is_empty()).then(|| {
+        let mid = active.len() / 2;
+        if active.len() % 2 == 1 { active[mid] } else { (active[mid - 1] + active[mid]) / 2. }
+    });
 
     // Pull requests, each counted once however many threads link it.
     let mut seen = HashSet::new();
@@ -1955,7 +2154,73 @@ pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Recap {
         }
     }
     recap.findings = findings(&recap);
+    if let Some(titles) = &facts.project_titles {
+        recap.by_project = Some(summarize_by_project(facts, period, titles));
+    }
     recap
+}
+
+fn summarize_by_project(
+    facts: &Facts,
+    period: &Period,
+    titles: &BTreeMap<String, String>,
+) -> Vec<ProjectRecap> {
+    #[derive(Default)]
+    struct Partition<'a> {
+        runs: Vec<&'a Run>,
+        asks: Vec<&'a Ask>,
+        handoffs: Vec<&'a Handoff>,
+        turns: Vec<&'a Turn>,
+    }
+    let project_key = |thread: &str| -> ProjectKey {
+        ProjectKey(
+            facts
+                .threads
+                .get(thread)
+                .and_then(|(project, _)| projects::normalize_id(Some(project.as_str()))),
+        )
+    };
+    let by_id: HashMap<&str, &Run> = facts.runs.iter().map(|r| (r.id.as_str(), r)).collect();
+    let mut partitions: BTreeMap<ProjectKey, Partition<'_>> = BTreeMap::new();
+    for run in &facts.runs {
+        partitions.entry(project_key(&run.thread)).or_default().runs.push(run);
+    }
+    for ask in &facts.asks {
+        partitions.entry(project_key(&ask.thread)).or_default().asks.push(ask);
+    }
+    for h in &facts.handoffs {
+        let key = if !h.thread.is_empty() {
+            project_key(&h.thread)
+        } else if let Some(parent) = h.run.as_deref().and_then(|id| by_id.get(id)) {
+            project_key(&parent.thread)
+        } else {
+            ProjectKey(None)
+        };
+        partitions.entry(key).or_default().handoffs.push(h);
+    }
+    for turn in &facts.turns {
+        partitions.entry(project_key(&turn.thread)).or_default().turns.push(turn);
+    }
+    partitions
+        .into_iter()
+        .filter_map(|(key, part)| {
+            let summary = summarize_scope(
+                &ScopeFacts {
+                    runs: &part.runs,
+                    asks: &part.asks,
+                    handoffs: &part.handoffs,
+                    turns: &part.turns,
+                    threads: &facts.threads,
+                    working: &facts.working,
+                },
+                period,
+                None,
+            );
+            let title = projects::title_for(titles, key.as_deref());
+            let entry = summary.into_project(key.0, title);
+            entry.has_activity().then_some(entry)
+        })
+        .collect()
 }
 
 /// Up to three plain facts, each with what it rests on. Fixed rules, in order of weight; a
@@ -2044,13 +2309,18 @@ fn findings(r: &Recap) -> Vec<Finding> {
 
 /// Read and work out a period from T3's database.
 pub fn load(path: &Path, period: &Period, local: Local) -> Result<Recap, SourceError> {
+    load_with(path, period, local, ProjectMode::Global)
+}
+
+/// Read and work out a period from T3's database, optionally including a per-project breakdown.
+pub fn load_with(path: &Path, period: &Period, local: Local, projects: ProjectMode) -> Result<Recap, SourceError> {
     let db = open(path)?;
     let reader = ItemReader { now: period.now, times: TimeQuery::configured() };
     let workers = ItemWorkers { path, count: fanout::configured_workers() };
     let probe = if cache_enabled() { cache::Snapshot::probe(&db, path) } else { None };
     let facts = read_in_transaction(&db, path, || {
         let cache = probe.and_then(|probe| probe.open(&db));
-        read(&db, period, |facts| {
+        read_with_projects(&db, period, projects, |facts| {
             if let Some(cache) = cache {
                 record_cache_stats(0, 0, 0);
                 return read_cached_items(&db, facts, &reader, &workers, cache, || {});
@@ -2066,12 +2336,17 @@ pub fn load(path: &Path, period: &Period, local: Local) -> Result<Recap, SourceE
 /// A made-up period, built as a small in-memory T3 database and read through the same reader,
 /// so `--demo` shows what a real week or month would without opening anyone's records.
 pub fn demo(period: &Period, local: Local) -> Result<Recap, SourceError> {
+    demo_with(period, local, ProjectMode::Global)
+}
+
+/// [`demo`], optionally including a per-project breakdown.
+pub fn demo_with(period: &Period, local: Local, projects: ProjectMode) -> Result<Recap, SourceError> {
     let path = Path::new(":memory:");
     let fail = |e: rusqlite::Error| source_error(path, "schema", e.to_string());
     let db = Connection::open_in_memory().map_err(fail)?;
     let first = weekday(&at(local, (period.start() / 1000.).floor() as i64)) as usize;
     demo_fill(&db, period, first).map_err(fail)?;
-    let facts = read_from(&db, path, period)?;
+    let facts = read_from_with(&db, path, period, projects)?;
     Ok(summarize(&facts, period, local))
 }
 
@@ -2109,6 +2384,7 @@ fn demo_fill(db: &Connection, period: &Period, first_weekday: usize) -> rusqlite
     // Tasks a day, Monday first: a working week with a busy Thursday and a quiet weekend.
     const PER_DAY: [u64; 7] = [58, 96, 112, 171, 104, 39, 51];
     db.execute_batch(DEMO_SCHEMA)?;
+    projects::fill_demo_projects(db)?;
     db.execute_batch("BEGIN")?;
     let minute = 60_000.;
     let mut seed = 0u64;
@@ -3324,7 +3600,282 @@ mod tests {
         db.execute(&format!("DELETE FROM {P}runtime_requests"), []).unwrap();
         waiting_item(&db, "approval_request", Some("r"), "completed", 10.5, Some(12.));
         assert_eq!(waiting_result(&db).split.waiting, 0.);
+    }
 
+    #[test]
+    fn by_project_matches_global_handles_edge_cases_and_preserves_privacy() {
+        use serde_json::json;
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(DEMO_SCHEMA).unwrap();
+        db.execute_batch(
+            "CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace_root TEXT NOT NULL, deleted_at TEXT);
+             INSERT INTO projection_projects VALUES('p0', 'No project', '/secret/never-read/scratch', NULL);
+             INSERT INTO projection_projects VALUES('p1', 'Loupe\x1bCore', '/secret/never-read/loupe', NULL);
+             INSERT INTO projection_projects VALUES('p2', 'Archived App', '/secret/never-read/old', '2026-11-01T00:00:00.000Z');
+             INSERT INTO projection_projects VALUES('p3', '   ', '/secret/never-read/blank', NULL);",
+        ).unwrap();
+
+        let p = |v: serde_json::Value| v.to_string();
+        let period = week();
+        // Threads covering: scratch project, real project, deleted project, blank-title project,
+        // missing projection_projects row, NULL/blank projectId, wait-only thread, token-only thread,
+        // and stale project with an unresolved old ask that must NOT emit a phantom zero bucket.
+        for (tid, pid, delegate) in [
+            ("t_scratch", Some("p0"), false),
+            ("t_loupe", Some("p1"), false),
+            ("t_deleted", Some("p2"), true),
+            ("t_blank_title", Some("p3"), false),
+            ("t_missing_proj", Some("p7"), false),
+            ("t_null", None, false),
+            ("t_blank", Some("   "), false),
+            ("t_wait_only", Some("p_wait"), false),
+            ("t_token_only", Some("p_tok"), false),
+            ("t_stale", Some("p_stale"), false),
+        ] {
+            db.execute(
+                &format!("INSERT INTO {P}threads VALUES(?1,?2,NULL,NULL)"),
+                params![tid, p(json!({
+                    "projectId": pid,
+                    "createdAt": "2026-11-09T09:00:00.000Z",
+                    "lineage": {"relationshipToParent": if delegate { json!("subagent") } else { json!(null) }},
+                    "pullRequests": [],
+                }))],
+            ).unwrap();
+        }
+        // Runs on various projects + one run on a missing thread row (grouped into projectless).
+        for (rid, tid, prov, model, a, b, files, add, del) in [
+            ("r0", "t_scratch", "claudeAgent", "claude-opus-5-5", "2026-11-10T10:00:00.000Z", "2026-11-10T11:00:00.000Z", 1, 10, 2),
+            ("r1", "t_loupe", "codex", "gpt-6.1-sol", "2026-11-10T10:00:00.000Z", "2026-11-10T12:00:00.000Z", 2, 50, 5),
+            ("r2", "t_deleted", "claudeAgent", "claude-sonnet-5-5", "2026-11-10T13:00:00.000Z", "2026-11-10T14:00:00.000Z", 0, 0, 0),
+            ("r3", "t_blank_title", "claudeAgent", "claude-sonnet-5-5", "2026-11-10T14:00:00.000Z", "2026-11-10T14:30:00.000Z", 0, 0, 0),
+            ("r4", "t_missing_proj", "codex", "gpt-6.1-sol", "2026-11-10T15:00:00.000Z", "2026-11-10T15:30:00.000Z", 1, 7, 1),
+            ("r5", "t_null", "claudeAgent", "claude-opus-5-5", "2026-11-10T16:00:00.000Z", "2026-11-10T16:30:00.000Z", 0, 0, 0),
+            ("r6", "t_blank", "claudeAgent", "claude-opus-5-5", "2026-11-10T17:00:00.000Z", "2026-11-10T17:30:00.000Z", 0, 0, 0),
+            ("r7", "t_missing_thread", "claudeAgent", "claude-opus-5-5", "2026-11-10T18:00:00.000Z", "2026-11-10T18:30:00.000Z", 0, 0, 0),
+        ] {
+            db.execute(
+                &format!("INSERT INTO {P}runs VALUES(?1,?2,1,?3,?4,?5)"),
+                params![rid, tid, p(json!({"status":"completed","providerInstanceId":prov,"startedAt":a,"modelSelection":{"model":model}})), a, b],
+            ).unwrap();
+            if files > 0 {
+                db.execute(
+                    &format!("INSERT INTO {P}turn_items VALUES(?1,?2,?3,NULL,NULL,'checkpoint','completed',?4,1,?5)"),
+                    params![format!("cp_{rid}"), tid, rid, b, p(json!({"files":[{"additions":add,"deletions":del}]}))],
+                ).unwrap();
+            }
+        }
+        // Handoff originating on t_loupe (p1): must attribute to p1, not p2.
+        db.execute(
+            &format!("INSERT INTO {P}subagents VALUES('s1','t_loupe',?1)"),
+            params![p(json!({
+                "runId": "r1",
+                "origin": "app_owned",
+                "status": "completed",
+                "model": "claude-sonnet-5-5",
+                "startedAt": "2026-11-10T10:15:00.000Z",
+                "completedAt": "2026-11-10T10:45:00.000Z"
+            }))],
+        ).unwrap();
+        // Wait-only thread (p_wait): answered ask in period, no run in period.
+        db.execute(
+            &format!("INSERT INTO {P}runtime_requests VALUES('req_wait','t_wait_only',NULL,'command_approval','resolved','2026-11-11T10:00:00.000Z','2026-11-11T10:30:00.000Z')"),
+            [],
+        ).unwrap();
+        // Token-only thread (p_tok): completed turn in period, no run in period.
+        db.execute(
+            &format!("INSERT INTO {P}provider_turns VALUES('t_token_only',NULL,1,?1,'2026-11-11T11:00:00.000Z','2026-11-11T11:05:00.000Z')"),
+            params![p(json!({
+                "turnTokenUsage": {"usageStatus":"complete","inputTokens":1234,"outputTokens":56,"cachedInputTokens":100},
+                "tokenUsage": {"usedTokens":950,"maxTokens":1000}
+            }))],
+        ).unwrap();
+        // Stale unresolved ask created before period on t_stale (p_stale): zero activity in period.
+        db.execute(
+            &format!("INSERT INTO {P}runtime_requests VALUES('req_stale','t_stale',NULL,'command_approval','pending','2026-11-01T10:00:00.000Z',NULL)"),
+            [],
+        ).unwrap();
+
+        // 1. Default global read must NOT query projection_projects.
+        PREPARED.with(|sql| sql.borrow_mut().clear());
+        let global_facts = read_from(&db, Path::new("fixture"), &period).unwrap();
+        let global_prepared = PREPARED.with(|sql| std::mem::take(&mut *sql.borrow_mut()));
+        assert!(
+            global_prepared.iter().all(|sql| !sql.contains("projection_projects")),
+            "default Recap must not query projection_projects: {global_prepared:#?}"
+        );
+        let global = summarize(&global_facts, &period, &zone);
+        assert!(global.by_project.is_none());
+        let global_json = printed_json(&global).unwrap();
+        assert!(!global_json.contains("by_project"));
+
+        // 2. Opt-in --by-project queries projection_projects (only project_id, title) and never leaks workspace_root.
+        PREPARED.with(|sql| sql.borrow_mut().clear());
+        let by_proj_facts = read_from_with(&db, Path::new("fixture"), &period, ProjectMode::ByProject).unwrap();
+        let by_proj_prepared = PREPARED.with(|sql| std::mem::take(&mut *sql.borrow_mut()));
+        assert!(by_proj_prepared.iter().any(|sql| sql == projects::TITLES_SQL));
+        assert!(by_proj_prepared.iter().all(|sql| !sql.contains("workspace_root")));
+        let with_projects = summarize(&by_proj_facts, &period, &zone);
+
+        // Global fields are 100% equal once by_project is stripped.
+        let mut stripped = with_projects.clone();
+        stripped.by_project = None;
+        assert_eq!(stripped, global);
+
+        let json_text = printed_json(&with_projects).unwrap();
+        assert!(!json_text.contains("never-read"), "workspace_root leaked into JSON");
+        assert!(!json_text.contains("workspace_root"));
+        assert!(json_text.starts_with("{\n  \"schema\": 1,\n"));
+        // by_project must be the last top-level key.
+        assert!(json_text.rfind("\"by_project\":").unwrap() > json_text.rfind("\"findings\":").unwrap());
+
+        let entries = with_projects.by_project.as_ref().unwrap();
+        let ids: Vec<Option<&str>> = entries.iter().map(|e| e.project_id.as_deref()).collect();
+        // Real projects sorted ascending by project_id, p_stale omitted, projectless bucket last.
+        assert_eq!(
+            ids,
+            vec![
+                Some("p0"),
+                Some("p1"),
+                Some("p2"),
+                Some("p3"),
+                Some("p7"),
+                Some("p_tok"),
+                Some("p_wait"),
+                None,
+            ]
+        );
+        let find = |id: Option<&str>| entries.iter().find(|e| e.project_id.as_deref() == id).unwrap();
+        assert_eq!(find(Some("p0")).title.as_deref(), Some("No project"));
+        assert_eq!(find(Some("p1")).title.as_deref(), Some("Loupe Core"));
+        assert_eq!(find(Some("p2")).title.as_deref(), Some("Archived App"));
+        assert_eq!(find(Some("p3")).title, None);
+        assert_eq!(find(Some("p7")).title, None);
+        assert_eq!(find(Some("p_tok")).title, None);
+        assert_eq!(find(Some("p_wait")).title, None);
+        assert_eq!(find(None).title, None);
+
+        // Handoff attributed to p1.
+        assert_eq!(find(Some("p1")).handed.count, 1);
+        assert_eq!(find(Some("p1")).handed.pairs, vec![("gpt 6.1-sol".into(), "sonnet 5.5".into(), 1)]);
+        assert_eq!(find(Some("p2")).handed.count, 0);
+
+        // Wait-only and token-only projects included with accurate metrics.
+        assert_eq!(find(Some("p_wait")).runs, 0);
+        assert_eq!(find(Some("p_wait")).asks.count, 1);
+        assert!((find(Some("p_wait")).asks.hours - 0.5).abs() < 1e-6);
+        assert_eq!(find(Some("p_tok")).runs, 0);
+        assert!(find(Some("p_tok")).tokens.reported);
+        assert_eq!(find(Some("p_tok")).tokens.input, 1234.);
+        assert_eq!(find(Some("p_tok")).turns_past_90, 1);
+
+        // Projectless bucket combines NULL, blank, and missing thread row.
+        assert_eq!(find(None).runs, 3);
+        assert_eq!(find(None).threads, 3);
+
+        // Additivity across projects equals global totals.
+        assert_eq!(entries.iter().map(|e| e.runs).sum::<u32>(), global.runs);
+        assert_eq!(entries.iter().map(|e| e.threads).sum::<u32>(), global.threads);
+        assert!((entries.iter().map(|e| e.hours).sum::<f64>() - global.hours).abs() < 1e-6);
+        assert_eq!(entries.iter().map(|e| e.lines_added).sum::<u64>(), global.lines_added);
+        assert_eq!(entries.iter().map(|e| e.lines_removed).sum::<u64>(), global.lines_removed);
+        assert_eq!(entries.iter().map(|e| e.handed.count).sum::<u32>(), global.handed.count);
+        assert_eq!(entries.iter().map(|e| e.asks.count).sum::<u32>(), global.asks.count);
+        assert_eq!(entries.iter().map(|e| e.tokens.input).sum::<f64>(), global.tokens.input);
+        assert_eq!(entries.iter().map(|e| e.turns_past_90).sum::<u32>(), global.turns_past_90);
+
+        // Entry JSON must omit by_day, by_hour, findings, and PR aggregates.
+        let value: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+        let first_entry = value["by_project"][0].as_object().unwrap();
+        for omitted in ["by_day", "by_hour", "findings", "prs_merged", "prs_open", "prs_closed"] {
+            assert!(!first_entry.contains_key(omitted), "unexpected per-project key {omitted}");
+        }
+    }
+
+    #[test]
+    fn by_project_empty_period_returns_empty_array_and_demo_has_projects() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(DEMO_SCHEMA).unwrap();
+        let period = week();
+        let empty = summarize(&read_from_with(&db, Path::new("empty"), &period, ProjectMode::ByProject).unwrap(), &period, &zone);
+        assert_eq!(empty.by_project, Some(vec![]));
+        let json: serde_json::Value = serde_json::from_str(&printed_json(&empty).unwrap()).unwrap();
+        assert_eq!(json["by_project"], serde_json::json!([]));
+
+        let demo_global = demo(&period, &zone).unwrap();
+        let demo_proj = demo_with(&period, &zone, ProjectMode::ByProject).unwrap();
+        let mut stripped = demo_proj.clone();
+        stripped.by_project = None;
+        assert_eq!(stripped, demo_global);
+        let list = demo_proj.by_project.as_ref().unwrap();
+        assert!(!list.is_empty());
+        assert!(list.iter().all(|p| p.project_id.is_some() && p.title.is_some()));
+        assert!(!printed_json(&demo_proj).unwrap().contains("never-read"));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn by_project_cache_reflects_live_project_rename_and_thread_move() {
+        let fixture = WorkerFixture::new();
+        let db = Connection::open(&fixture.source).unwrap();
+        db.execute_batch(
+            "CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace_root TEXT NOT NULL, deleted_at TEXT);
+             INSERT INTO projection_projects VALUES('p1', 'Original Name', '/secret/never-read/p1', NULL);
+             INSERT INTO projection_projects VALUES('p2', 'Destination', '/secret/never-read/p2', NULL);",
+        ).unwrap();
+        drop(db);
+
+        let period = week();
+        let store = fixture.dir.join("cache/recap-by-project.sqlite3");
+        let run_cached = |mode: ProjectMode| -> (Recap, usize) {
+            let db = open(&fixture.source).unwrap();
+            let probe = (0..200).find_map(|_| {
+                let probed = cache::Snapshot::probe_with_store(&db, &fixture.source, store.clone());
+                if probed.is_none() { std::thread::sleep(Duration::from_millis(1)); }
+                probed
+            }).expect("synthetic source settled");
+            let reader = ItemReader { now: period.now, times: TimeQuery::Sqlite };
+            let workers = ItemWorkers { path: &fixture.source, count: 1 };
+            let mut hits = 0usize;
+            let facts = read_in_transaction(&db, &fixture.source, || {
+                let cache = probe.open(&db).unwrap();
+                read_with_projects(&db, &period, mode, |facts| {
+                    request_cache_stats();
+                    read_cached_items(&db, facts, &reader, &workers, cache, || {})?;
+                    if let Some(msg) = take_cache_stats() {
+                        hits = msg.split_whitespace().nth(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+                    }
+                    Ok(())
+                })
+            }).unwrap();
+            (summarize(&facts, &period, &zone), hits)
+        };
+
+        let direct1 = summarize(&read_from_with(&open(&fixture.source).unwrap(), &fixture.source, &period, ProjectMode::ByProject).unwrap(), &period, &zone);
+        let (cold, cold_hits) = run_cached(ProjectMode::ByProject);
+        assert_eq!(cold_hits, 0);
+        assert_eq!(cold, direct1);
+        assert_eq!(
+            cold.by_project.as_ref().unwrap().iter().find(|p| p.project_id.as_deref() == Some("p1")).unwrap().title.as_deref(),
+            Some("Original Name")
+        );
+
+        let (warm, warm_hits) = run_cached(ProjectMode::ByProject);
+        assert!(warm_hits > 0);
+        assert_eq!(warm, direct1);
+
+        // Rename p1 and move t2 from p2 to p1: warm cache must still match live direct read.
+        let writer = Connection::open(&fixture.source).unwrap();
+        writer.execute("UPDATE projection_projects SET title='Renamed Live' WHERE project_id='p1'", []).unwrap();
+        writer.execute(&format!("UPDATE {P}threads SET payload_json=json_set(payload_json,'$.projectId','p1') WHERE thread_id='t2'"), []).unwrap();
+        drop(writer);
+
+        let direct2 = summarize(&read_from_with(&open(&fixture.source).unwrap(), &fixture.source, &period, ProjectMode::ByProject).unwrap(), &period, &zone);
+        let (after_rename, _) = run_cached(ProjectMode::ByProject);
+        assert_eq!(after_rename, direct2);
+        let list = after_rename.by_project.as_ref().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].project_id.as_deref(), Some("p1"));
+        assert_eq!(list[0].title.as_deref(), Some("Renamed Live"));
     }
 
 }

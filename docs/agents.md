@@ -17,8 +17,9 @@ mean, how a failure shows up, and what the numbers can and can't support.
 - Let Loupe read T3's database. Don't open, copy or query `statev2.sqlite`
   yourself. Loupe keeps prompts, message text, tool output and reasoning out of
   its results, and a direct query doesn't.
-- The output holds thread titles, model names and program names. Treat it as
-  the person's private data. Don't put it in a public issue or send it to an
+- The output holds thread titles, model names, program names and, when you pass
+  `--by-project`, project titles (never filesystem paths). Treat it as the
+  person's private data. Don't put it in a public issue or send it to an
   outside service without asking.
 - `loupe --version` says which release is installed. Fields can differ
   between releases, so note it when you report what Loupe said.
@@ -36,7 +37,8 @@ mean, how a failure shows up, and what the numbers can and can't support.
 | Does T3 Code send telemetry, and do the opt-outs work? | `loupe --telemetry-check --json` | JSON |
 
 Recap and Tools cover the last full week. Add `--this-week`, `--month` or
-`--this-month` for another period. `--trace` without an `ID` picks the latest
+`--this-month` for another period, and add `--by-project` with `--json` to
+include a per-project breakdown. `--trace` without an `ID` picks the latest
 task. An `ID` is a run id, a thread id, or the end of a thread id as the Tools
 report prints it.
 
@@ -108,10 +110,33 @@ explains what each number counts.
 - **Recap** (`--recap --json`): `period`, `from` and `to` (local dates),
   `so_far` (true for a period still running), and hours as decimal agent
   hours. Two agents at work for an hour are two agent hours. A day outside
-  T3's records is `null`, not zero.
+  T3's records is `null`, not zero. With `--by-project`, adds a trailing
+  `by_project` array (omitted without the flag; `[]` when empty) where each
+  entry carries `project_id`, `title`, `hours`, `split`, `runs`, `threads`,
+  `tasks`, `models`, `lines_added`, `lines_removed`, `file_changes`,
+  `runs_changing_files`, `handed`, `asks`, `tokens`, `compactions`,
+  `turns_past_90`, `tool_calls`, `closed_together`, `commands` and
+  `commands_failed` (omitting `by_day`, `by_hour`, `findings` and PR counts,
+  which stay global at top level).
 - **Tools** (`--tools --json`): the same period fields, then counts, and
   durations in milliseconds (`ms`, `busy_ms`). `commands.exits` breaks
-  failures down by exit code where the provider recorded one.
+  failures down by exit code where the provider recorded one. With
+  `--by-project`, adds a trailing `by_project` array (omitted without the
+  flag; `[]` when empty) where each entry carries `project_id`, `title`,
+  `calls`, `ms`, `busy_ms`, `failed`, `open`, `closed_together`, `threads`,
+  `without_run`, `commands`, `kinds` and `providers` (omitting `programs`,
+  `tools`, `lengths` and `longest`).
+- **Project buckets (`--by-project`)**: entries are ordered deterministically
+  by `project_id` ascending, with the projectless bucket (`"project_id": null,
+  "title": null`) last and omitted when it has no activity. Real projects keep
+  their `project_id` and sanitized `title` from `projection_projects` (deleted
+  project rows still resolve when present; T3's scratch project keeps its real
+  `project_id` and title, such as `"No project"`). When a real project's row is
+  missing or its title is blank, `title` is `null`; Loupe never reads or falls
+  back to `workspace_root` or filesystem paths. Threads with a missing or blank
+  `project_id` (and missing thread rows) group into the `project_id: null`
+  bucket; in Tools, a native subagent whose own thread row is missing falls
+  back to its parent thread's project.
 - **Trace** (`--trace --json`): one task. Times such as `requested`, `ended`,
   `now` and each span's `start` and `end` are Unix times in milliseconds.
   `ended` is `null` while the task runs. `split` gives the task's time in
