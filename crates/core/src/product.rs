@@ -7,6 +7,7 @@
 use crate::{
     clock, demo, integration,
     model::{self, Agent, Snapshot, State},
+    projects,
     recap, recap_view, tools, tools_view,
     source::{self, SourceError},
     telemetry, telemetry_view,
@@ -61,12 +62,14 @@ pub const RECAP_USAGE: &str = "  --recap           the last full week of agent w
   --narrow          with --recap, the short list a terminal under 80 columns
                     gets, whatever the terminal's size
   --json            with --recap, the numbers as JSON
+  --by-project      with --recap --json, add a per-project breakdown
 ";
 
 /// What `--help` adds for Tools, after Recap's: the original has neither.
 pub const TOOLS_USAGE: &str = "  --tools           what agents ran in the last full week and what failed: by kind
                     of tool, and for commands by program, with calls, time and failures
-                    (--this-week, --month, --this-month, --json and --demo as --recap)
+                    (--this-week, --month, --this-month, --json, --by-project
+                    and --demo as --recap)
   --wide, --compact with --tools, the 120-column report or the 80-column one,
                     whatever the terminal's size; without either, a terminal
                     of 120 columns or more gets the wide report
@@ -146,9 +149,9 @@ pub enum Command {
     /// `--theme-check NAME`.
     ThemeCheck { name: String },
     /// `--tools`: what agents ran in a week or a month and what failed, by kind and by program.
-    Tools { database: Database, now: Option<f64>, period: recap::Which, json: bool, size: Option<recap_view::Size>, theme: Option<String> },
+    Tools { database: Database, now: Option<f64>, period: recap::Which, json: bool, projects: projects::ProjectMode, size: Option<recap_view::Size>, theme: Option<String> },
     /// `--recap`: a week or a month of agent work on one card.
-    Recap { database: Database, now: Option<f64>, period: recap::Which, json: bool, size: Option<recap_view::Size>, theme: Option<String> },
+    Recap { database: Database, now: Option<f64>, period: recap::Which, json: bool, projects: projects::ProjectMode, size: Option<recap_view::Size>, theme: Option<String> },
     /// `--telemetry-check`: read-only check of T3 Code telemetry config and opt-outs.
     TelemetryCheck { demo: bool, now: Option<f64>, json: bool, size: Option<recap_view::Size>, theme: Option<String> },
     /// `--tray`: start the Windows system tray watcher (`loupe-tray.exe`) detached.
@@ -347,7 +350,7 @@ pub fn parse_in(args: &[String], env: &Environment) -> Result<Command, UsageErro
     let mut telemetry_flag = false;
     let mut tray_flag = false;
     let mut menubar_flag = false;
-    let (mut json, mut wide, mut compact, mut narrow) = (false, false, false, false);
+    let (mut json, mut by_project, mut wide, mut compact, mut narrow) = (false, false, false, false, false);
     let mut i = 0;
     let (mut trace, mut trace_target) = (false, None::<String>);
     while i < args.len() {
@@ -393,6 +396,7 @@ pub fn parse_in(args: &[String], env: &Environment) -> Result<Command, UsageErro
                 "--month" if env.themes => boolean(&mut month)?,
                 "--this-month" if env.themes => boolean(&mut this_month)?,
                 "--json" if env.themes => boolean(&mut json)?,
+                "--by-project" if env.themes => boolean(&mut by_project)?,
                 "--wide" if env.themes => boolean(&mut wide)?,
                 "--compact" if env.themes => boolean(&mut compact)?,
                 "--narrow" if env.themes => boolean(&mut narrow)?,
@@ -488,6 +492,7 @@ pub fn parse_in(args: &[String], env: &Environment) -> Result<Command, UsageErro
             || month
             || this_month
             || json
+            || by_project
             || wide
             || compact
             || narrow
@@ -521,6 +526,7 @@ pub fn parse_in(args: &[String], env: &Environment) -> Result<Command, UsageErro
             || month
             || this_month
             || json
+            || by_project
             || wide
             || compact
             || narrow
@@ -549,6 +555,7 @@ pub fn parse_in(args: &[String], env: &Environment) -> Result<Command, UsageErro
             || this_week
             || month
             || this_month
+            || by_project
             || status
             || once
             || watch
@@ -578,7 +585,7 @@ pub fn parse_in(args: &[String], env: &Environment) -> Result<Command, UsageErro
         });
     }
     if trace {
-        if recap || tools_flag || this_week || month || this_month || narrow || wide || compact || status || once || watch {
+        if recap || tools_flag || this_week || month || this_month || by_project || narrow || wide || compact || status || once || watch {
             return Err(UsageError("--trace goes with --json, --demo, --db and --theme only".into()));
         }
         return Ok(Command::Trace { database, now: now_ms, target: trace_target, json, theme });
@@ -586,8 +593,17 @@ pub fn parse_in(args: &[String], env: &Environment) -> Result<Command, UsageErro
     if recap && tools_flag {
         return Err(UsageError("--recap and --tools cannot be used together".into()));
     }
+    if by_project && !recap && !tools_flag {
+        return Err(UsageError("--by-project goes with --recap --json or --tools --json".into()));
+    }
     if (this_week || month || this_month || json || wide || compact || narrow) && !recap && !tools_flag {
         return Err(UsageError("--this-week, --month, --this-month, --json, --wide, --compact and --narrow go with --recap or --tools".into()));
+    }
+    if by_project && (status || once || watch) {
+        return Err(UsageError("--by-project cannot be used with --status, --once or --watch".into()));
+    }
+    if by_project && !json {
+        return Err(UsageError("--by-project requires --json".into()));
     }
     if u8::from(this_week) + u8::from(month) + u8::from(this_month) > 1 {
         return Err(UsageError("--this-week, --month and --this-month cannot be used together".into()));
@@ -603,6 +619,7 @@ pub fn parse_in(args: &[String], env: &Environment) -> Result<Command, UsageErro
         };
         return Err(UsageError(message.into()));
     }
+    let projects = if by_project { projects::ProjectMode::ByProject } else { projects::ProjectMode::Global };
     if tools_flag {
         let period = match (this_week, month, this_month) {
             (true, ..) => recap::Which::ThisWeek,
@@ -611,7 +628,7 @@ pub fn parse_in(args: &[String], env: &Environment) -> Result<Command, UsageErro
             _ => recap::Which::LastWeek,
         };
         let size = if wide { Some(recap_view::Size::Wide) } else { compact.then_some(recap_view::Size::Compact) };
-        return Ok(Command::Tools { database, now: now_ms, period, json, size, theme });
+        return Ok(Command::Tools { database, now: now_ms, period, json, projects, size, theme });
     }
     if recap {
         let size = if wide {
@@ -627,7 +644,7 @@ pub fn parse_in(args: &[String], env: &Environment) -> Result<Command, UsageErro
             (_, _, true) => recap::Which::ThisMonth,
             _ => recap::Which::LastWeek,
         };
-        return Ok(Command::Recap { database, now: now_ms, period, json, size, theme });
+        return Ok(Command::Recap { database, now: now_ms, period, json, projects, size, theme });
     }
     if status {
         Ok(Command::Status {
@@ -863,13 +880,13 @@ pub fn headless() -> Result<bool, Box<dyn std::error::Error>> {
                 Err(error) => Err(error.into()),
             }
         }
-        Command::Tools { database, now, period, json, size, theme } => {
-            let code = tools_command(&database, now.unwrap_or_else(clock::wall_now), period, json, size, theme.as_deref())?;
+        Command::Tools { database, now, period, json, projects, size, theme } => {
+            let code = tools_command(&database, now.unwrap_or_else(clock::wall_now), period, json, projects, size, theme.as_deref())?;
             if code != 0 { std::process::exit(code); }
             Ok(true)
         }
-        Command::Recap { database, now, period, json, size, theme } => {
-            let code = recap_command(&database, now.unwrap_or_else(clock::wall_now), period, json, size, theme.as_deref())?;
+        Command::Recap { database, now, period, json, projects, size, theme } => {
+            let code = recap_command(&database, now.unwrap_or_else(clock::wall_now), period, json, projects, size, theme.as_deref())?;
             if code != 0 {
                 std::process::exit(code);
             }
@@ -943,11 +960,21 @@ pub fn load_tools(
     selected: recap::Which,
     local: recap::Local<'_>,
 ) -> Result<ReportRead<tools::Tools>, SourceError> {
+    load_tools_with(database, now, selected, local, projects::ProjectMode::Global)
+}
+
+pub fn load_tools_with(
+    database: &Database,
+    now: f64,
+    selected: recap::Which,
+    local: recap::Local<'_>,
+    projects: projects::ProjectMode,
+) -> Result<ReportRead<tools::Tools>, SourceError> {
     load_report(selected, |which| {
         let period = recap::Period::new(now, which, local);
         match database {
-            Database::Demo => tools::demo(&period, local),
-            Database::Path { path, .. } => tools::load(path, &period, local),
+            Database::Demo => tools::demo_with(&period, local, projects),
+            Database::Path { path, .. } => tools::load_with(path, &period, local, projects),
         }
     }, tools::Tools::is_empty)
 }
@@ -958,11 +985,21 @@ pub fn load_recap(
     selected: recap::Which,
     local: recap::Local<'_>,
 ) -> Result<ReportRead<recap::Recap>, SourceError> {
+    load_recap_with(database, now, selected, local, projects::ProjectMode::Global)
+}
+
+pub fn load_recap_with(
+    database: &Database,
+    now: f64,
+    selected: recap::Which,
+    local: recap::Local<'_>,
+    projects: projects::ProjectMode,
+) -> Result<ReportRead<recap::Recap>, SourceError> {
     load_report(selected, |which| {
         let period = recap::Period::new(now, which, local);
         match database {
-            Database::Demo => recap::demo(&period, local),
-            Database::Path { path, .. } => recap::load(path, &period, local),
+            Database::Demo => recap::demo_with(&period, local, projects),
+            Database::Path { path, .. } => recap::load_with(path, &period, local, projects),
         }
     }, recap::Recap::is_empty)
 }
@@ -1041,11 +1078,11 @@ fn telemetry_command(
 }
 
 /// `--tools`. Returns the exit code: 0, or 1 when T3's database can't be read.
-fn tools_command(database: &Database, now: f64, which: recap::Which, json: bool, size: Option<recap_view::Size>, theme: Option<&str>) -> Result<i32, Box<dyn std::error::Error>> {
+fn tools_command(database: &Database, now: f64, which: recap::Which, json: bool, projects: projects::ProjectMode, size: Option<recap_view::Size>, theme: Option<&str>) -> Result<i32, Box<dyn std::error::Error>> {
     let local: recap::Local = &crate::platform::local_time;
     let month = which.span() == recap::Span::Month;
     let (span, demo_tip) = if month { ("month", "Just looking? loupe --tools --month --demo shows a made-up month.") } else { ("week", "Just looking? loupe --tools --demo shows a made-up week.") };
-    let read = load_tools(database, now, which, local).map(|read| read.value);
+    let read = load_tools_with(database, now, which, local, projects).map(|read| read.value);
     let source = if matches!(database, Database::Demo) { recap_view::Source::Demo } else { recap_view::Source::Records };
     let terminal = io::stdout().is_terminal();
     let color = recap_color(terminal, &|name| std::env::var(name).ok());
@@ -1120,11 +1157,11 @@ fn tools_command(database: &Database, now: f64, which: recap::Which, json: bool,
 }
 
 /// `--recap`. Returns the exit code: 0, or 1 when T3's database can't be read.
-fn recap_command(database: &Database, now: f64, which: recap::Which, json: bool, size: Option<recap_view::Size>, theme: Option<&str>) -> Result<i32, Box<dyn std::error::Error>> {
+fn recap_command(database: &Database, now: f64, which: recap::Which, json: bool, projects: projects::ProjectMode, size: Option<recap_view::Size>, theme: Option<&str>) -> Result<i32, Box<dyn std::error::Error>> {
     let local: recap::Local = &crate::platform::local_time;
     let month = which.span() == recap::Span::Month;
     let (span, demo_tip) = if month { ("month", "Just looking? loupe --recap --month --demo shows a made-up month.") } else { ("week", "Just looking? loupe --recap --demo shows a made-up week.") };
-    let read = load_recap(database, now, which, local).map(|read| read.value);
+    let read = load_recap_with(database, now, which, local, projects).map(|read| read.value);
     let source = if matches!(database, Database::Demo) { recap_view::Source::Demo } else { recap_view::Source::Records };
     let terminal = io::stdout().is_terminal();
     let color = recap_color(terminal, &|name| std::env::var(name).ok());
@@ -1753,7 +1790,7 @@ mod tests {
         for (flag, period) in [("", recap::Which::LastWeek), ("--this-week", recap::Which::ThisWeek), ("--month", recap::Which::LastMonth), ("--this-month", recap::Which::ThisMonth)] {
             let mut flags = vec!["--tools", "--json", "--demo", "--theme=paper", "--now-ms", "5"];
             if !flag.is_empty() { flags.push(flag); }
-            assert!(matches!(parse_in(&args(&flags), &themed).unwrap(), Command::Tools { database: Database::Demo, now: Some(5.0), period: asked, json: true, size: None, theme: Some(theme) } if asked == period && theme == "paper"));
+            assert!(matches!(parse_in(&args(&flags), &themed).unwrap(), Command::Tools { database: Database::Demo, now: Some(5.0), period: asked, json: true, projects: projects::ProjectMode::Global, size: None, theme: Some(theme) } if asked == period && theme == "paper"));
         }
         assert_eq!(parse_in(&args(&["--tools", "--recap"]), &themed), Err(UsageError("--recap and --tools cannot be used together".into())));
         for (flag, size) in [("--wide", recap_view::Size::Wide), ("--compact", recap_view::Size::Compact)] {
@@ -1769,10 +1806,10 @@ mod tests {
         let themed = Environment { themes: true, ..env("/tmp/home", None) };
         assert_eq!(
             parse_in(&args(&["--recap", "--demo"]), &themed).unwrap(),
-            Command::Recap { database: Database::Demo, now: None, period: recap::Which::LastWeek, json: false, size: None, theme: None }
+            Command::Recap { database: Database::Demo, now: None, period: recap::Which::LastWeek, json: false, projects: projects::ProjectMode::Global, size: None, theme: None }
         );
         match parse_in(&args(&["--recap", "--this-week", "--json", "--theme=paper", "--now-ms", "5"]), &themed).unwrap() {
-            Command::Recap { period: recap::Which::ThisWeek, json: true, now: Some(now), theme: Some(theme), size: None, database: Database::Path { .. } } => {
+            Command::Recap { period: recap::Which::ThisWeek, json: true, projects: projects::ProjectMode::Global, now: Some(now), theme: Some(theme), size: None, database: Database::Path { .. } } => {
                 assert_eq!((now, theme.as_str()), (5., "paper"));
             }
             other => panic!("{other:?}"),
@@ -1800,9 +1837,86 @@ mod tests {
         assert!(parse_in(&args(&["--recap=1"]), &themed).is_err());
         assert!(usage(true).contains("--recap") && !usage(false).contains("--recap"));
         // With the original's behavior asked for, they are unknown options, as they are to it.
-        for flag in ["--recap", "--this-week", "--month", "--this-month", "--json", "--wide", "--compact", "--narrow"] {
+        for flag in ["--recap", "--this-week", "--month", "--this-month", "--json", "--by-project", "--wide", "--compact", "--narrow"] {
             assert_eq!(parse_in(&args(&[flag]), &env("/tmp/home", None)), Err(UsageError(format!("Unknown option '{flag}'"))));
         }
+    }
+
+    #[test]
+    fn by_project_requires_recap_or_tools_with_json_and_rejects_other_modes() {
+        let themed = Environment { themes: true, windows: true, macos: true, ..env("/tmp/home", None) };
+        let original = Environment { themes: false, windows: true, macos: true, ..env("/tmp/home", None) };
+
+        for (base, period_flag, period) in [
+            ("--recap", "", recap::Which::LastWeek),
+            ("--recap", "--this-week", recap::Which::ThisWeek),
+            ("--recap", "--month", recap::Which::LastMonth),
+            ("--recap", "--this-month", recap::Which::ThisMonth),
+            ("--tools", "", recap::Which::LastWeek),
+            ("--tools", "--this-week", recap::Which::ThisWeek),
+            ("--tools", "--month", recap::Which::LastMonth),
+            ("--tools", "--this-month", recap::Which::ThisMonth),
+        ] {
+            let mut flags = vec![base, "--json", "--by-project", "--demo"];
+            if !period_flag.is_empty() {
+                flags.push(period_flag);
+            }
+            match parse_in(&args(&flags), &themed).unwrap() {
+                Command::Recap { json: true, projects: projects::ProjectMode::ByProject, period: got, .. }
+                    if base == "--recap" => assert_eq!(got, period),
+                Command::Tools { json: true, projects: projects::ProjectMode::ByProject, period: got, .. }
+                    if base == "--tools" => assert_eq!(got, period),
+                other => panic!("unexpected command for {flags:?}: {other:?}"),
+            }
+        }
+
+        // Requires --json in v1.
+        for flags in [
+            &["--recap", "--by-project"][..],
+            &["--tools", "--by-project"][..],
+            &["--recap", "--by-project", "--demo"][..],
+            &["--tools", "--by-project", "--month"][..],
+        ] {
+            assert_eq!(
+                parse_in(&args(flags), &themed),
+                Err(UsageError("--by-project requires --json".into())),
+                "{flags:?}"
+            );
+        }
+
+        // Rejected outside --recap / --tools and when combined with other modes.
+        for flags in [
+            &["--by-project"][..],
+            &["--by-project", "--json"][..],
+            &["--status", "--by-project"][..],
+            &["--status", "--watch", "--by-project"][..],
+            &["--once", "--by-project"][..],
+            &["--trace", "--json", "--by-project"][..],
+            &["--telemetry-check", "--json", "--by-project"][..],
+            &["--tray", "--by-project"][..],
+            &["--menubar", "--by-project"][..],
+            &["--recap", "--json", "--by-project", "--status"][..],
+            &["--recap", "--json", "--by-project", "--once"][..],
+            &["--recap", "--json", "--by-project", "--watch"][..],
+            &["--tools", "--json", "--by-project", "--status"][..],
+            &["--tools", "--json", "--by-project", "--once"][..],
+            &["--tools", "--json", "--by-project", "--watch"][..],
+            &["--recap", "--json", "--by-project=foo"][..],
+            &["--version", "--by-project"][..],
+        ] {
+            assert!(parse_in(&args(flags), &themed).is_err(), "{flags:?} should be rejected");
+        }
+
+        // Gated behind env.themes (LOUPE_NO_THEMES=1 rejects it as unknown).
+        assert_eq!(
+            parse_in(&args(&["--by-project"]), &original),
+            Err(UsageError("Unknown option '--by-project'".into()))
+        );
+        assert!(usage(true).contains("--by-project"));
+        assert!(!usage(false).contains("--by-project"));
+        assert!(!USAGE.contains("--by-project"));
+        assert!(RECAP_USAGE.contains("--by-project"));
+        assert!(TOOLS_USAGE.contains("--by-project"));
     }
 
     #[test]

@@ -412,8 +412,39 @@ def main(scratch):
                 cache_result(args, {**color, **settings}, expected.stdout, b"")
         return True
 
+    def by_project_demo_and_usage():
+        for cmd in ("--recap", "--tools"):
+            base = piped([cmd, "--demo", "--json"])
+            with_proj = piped([cmd, "--demo", "--json", "--by-project"])
+            assert base.returncode == 0 and with_proj.returncode == 0
+            assert base.stderr == "" and with_proj.stderr == ""
+            base_doc = json.loads(base.stdout)
+            proj_doc = json.loads(with_proj.stdout)
+            assert "by_project" not in base_doc
+            assert list(proj_doc.keys())[0] == "schema" and proj_doc["schema"] == 1
+            assert list(proj_doc.keys())[-1] == "by_project"
+            entries = proj_doc.pop("by_project")
+            assert proj_doc == base_doc
+            assert len(entries) == 9 and [e["project_id"] for e in entries] == sorted(e["project_id"] for e in entries)
+            assert "never-read" not in with_proj.stdout
+        for bad in (
+            ["--by-project"],
+            ["--by-project", "--json"],
+            ["--recap", "--by-project"],
+            ["--tools", "--by-project"],
+            ["--recap", "--json", "--by-project", "--status"],
+            ["--tools", "--json", "--by-project", "--once"],
+            ["--trace", "--json", "--by-project"],
+            ["--telemetry-check", "--json", "--by-project"],
+        ):
+            assert piped(bad).returncode == 2, f"expected exit 2 for {bad}"
+        orig = piped(["--recap", "--json", "--by-project", "--demo"], {"LOUPE_NO_THEMES": "1"})
+        assert orig.returncode == 2 and "Unknown option" in orig.stderr
+        return True
+
     big = (120, 40)
     checks = [
+        ("--by-project adds a deterministic breakdown to --recap/--tools --json and rejects misuse", by_project_demo_and_usage),
         ("reader modes keep fixture JSON and wide cards across cache-off, cold, and warm reads", reader_modes_keep_cards),
         ("non-strict JSON gives the same notice at every worker count", non_strict_payload_keeps_the_notice),
         ("skim off uses SQLite's JSON parser", off_uses_sqlite_json),

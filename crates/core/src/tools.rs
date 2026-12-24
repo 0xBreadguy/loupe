@@ -8,7 +8,9 @@
 //! `LOUPE_SKIM=off` to use SQLite's JSON parser.
 
 use crate::{
-    fanout, program, recap::{self, DAYS, DEMO_SCHEMA, HOUR, Local, Period, Span, iso, local_date, ms},
+    fanout, program,
+    projects::{self, ProjectKey, ProjectLookup, ProjectMode},
+    recap::{self, DAYS, DEMO_SCHEMA, HOUR, Local, Period, Span, iso, local_date, ms},
     skim, source::SourceError, terminal,
 };
 use rusqlite::{Connection, Row as SqlRow, Statement, params, types::ValueRef};
@@ -62,6 +64,27 @@ pub struct Tools {
     pub providers: Vec<Provider>,
     pub longest: Vec<Long>,
     pub min_for_rate: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_project: Option<Vec<ProjectTools>>,
+}
+
+/// Per-project breakdown entry emitted in `--tools --json --by-project`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProjectTools {
+    pub project_id: Option<String>,
+    pub title: Option<String>,
+    pub calls: u32,
+    pub ms: f64,
+    pub busy_ms: f64,
+    pub failed: u32,
+    pub open: u32,
+    #[serde(default)]
+    pub closed_together: u32,
+    pub threads: u32,
+    pub without_run: u32,
+    pub commands: Commands,
+    pub kinds: Vec<Row>,
+    pub providers: Vec<Provider>,
 }
 
 impl Tools {
@@ -277,6 +300,7 @@ const LINES: &[(&str, &[&str], Option<&str>)] = &[
 pub struct Facts {
     calls: Vec<Call>,
     first_record: Option<f64>,
+    projects: Option<ProjectLookup>,
 }
 
 #[derive(Debug)]
@@ -503,9 +527,10 @@ struct Queries {
     child_calls: String,
     children: String,
     first_record: String,
+    child_column: &'static str,
 }
 
-fn queries(child: &str, started: &str, completed: &str, skim: Option<skim::Mode>) -> Queries {
+fn queries(child: &'static str, started: &str, completed: &str, skim: Option<skim::Mode>) -> Queries {
     let (run_calls, child_calls) = (
         call_sql(skim, "run_id=?1", " ORDER BY ordinal, rowid", ""),
         call_sql(skim, "thread_id=?1 AND run_id IS NULL", "", ""),
@@ -528,6 +553,7 @@ fn queries(child: &str, started: &str, completed: &str, skim: Option<skim::Mode>
            FROM children LEFT JOIN {P}threads t USING (thread_id)"),
         // Thread creation times establish coverage. Never titles, messages, or other content.
         first_record: format!("SELECT json_extract(payload_json,'$.createdAt') FROM {P}threads"),
+        child_column: child,
     }
 }
 
@@ -589,16 +615,32 @@ fn head_calls_with(scope: &str, order: &str, extra: &str) -> String {
 /// Read a period in one transaction on the supplied connection, using the same skim
 /// setting as `load`.
 pub fn read_from(db: &Connection, path: &Path, period: &Period) -> Result<Facts, SourceError> {
-    read_with(db, path, period, configured_skim())
+    read_from_with(db, path, period, ProjectMode::Global)
+}
+
+/// [`read_from`], optionally including live thread-to-project lookup and project titles.
+pub fn read_from_with(db: &Connection, path: &Path, period: &Period, projects: ProjectMode) -> Result<Facts, SourceError> {
+    read_with_projects(db, path, period, configured_skim(), projects)
 }
 
 /// `read_from`, with the calls read through `skim.rs` when a mode is given.
 pub fn read_with(db: &Connection, path: &Path, period: &Period, skim: Option<skim::Mode>) -> Result<Facts, SourceError> {
+    read_with_projects(db, path, period, skim, ProjectMode::Global)
+}
+
+/// [`read_with`], optionally including live thread-to-project lookup and project titles.
+pub fn read_with_projects(
+    db: &Connection,
+    path: &Path,
+    period: &Period,
+    skim: Option<skim::Mode>,
+    projects: ProjectMode,
+) -> Result<Facts, SourceError> {
     let fail = |e| source_error(path, e);
     db.pragma_update(None, "query_only", true).map_err(fail)?;
     register_call_functions(db, skim).map_err(fail)?;
     db.execute_batch("BEGIN").map_err(fail)?;
-    let result = read(db, period, skim);
+    let result = read(db, period, skim, projects);
     let ended = db.execute_batch("ROLLBACK");
     let facts = result.map_err(fail)?;
     ended.map_err(fail)?;
@@ -624,7 +666,7 @@ fn source_queries(db: &Connection, skim: Option<skim::Mode>) -> rusqlite::Result
     ))
 }
 
-fn read(db: &Connection, period: &Period, skim: Option<skim::Mode>) -> rusqlite::Result<Facts> {
+fn read(db: &Connection, period: &Period, skim: Option<skim::Mode>, projects: ProjectMode) -> rusqlite::Result<Facts> {
     let sql = source_queries(db, skim)?;
     let (from, to) = (iso(period.start()), iso(period.until()));
     let mut facts = Facts::default();
@@ -649,6 +691,9 @@ fn read(db: &Connection, period: &Period, skim: Option<skim::Mode>) -> rusqlite:
     }
 
     facts.first_record = first_record(db, &sql.first_record)?;
+    if projects.is_by_project() {
+        facts.projects = Some(projects::read_thread_lookup(db, sql.child_column)?);
+    }
     Ok(facts)
 }
 
@@ -779,10 +824,15 @@ fn split_name(recorded: String) -> (Option<String>, Option<String>) {
 }
 
 pub fn load(path: &Path, period: &Period, local: Local) -> Result<Tools, SourceError> {
+    load_with(path, period, local, ProjectMode::Global)
+}
+
+/// Read and work out a Tools report from T3's database, optionally including a per-project breakdown.
+pub fn load_with(path: &Path, period: &Period, local: Local, projects: ProjectMode) -> Result<Tools, SourceError> {
     let enabled = cache_enabled(std::env::var("LOUPE_CACHE").ok().as_deref(),
                                 std::env::var("LOUPE_NO_CACHE").ok().as_deref());
     let measure = std::env::var("LOUPE_CACHE_STATS").ok().as_deref() == Some("1");
-    let result = load_file(path, period, enabled, None, measure);
+    let result = load_file(path, period, enabled, None, measure, projects);
     if measure {
         let stats = result.as_ref().ok().and_then(|(_, stats)| *stats);
         eprintln!("{}", cache_diagnostic(stats));
@@ -792,16 +842,16 @@ pub fn load(path: &Path, period: &Period, local: Local) -> Result<Tools, SourceE
     Ok(summarize(&facts, period, local))
 }
 
-fn load_file(path: &Path, period: &Period, enabled: bool, store: Option<&Path>, measure: bool) -> Result<(Facts, Option<CacheStats>), SourceError> {
+fn load_file(path: &Path, period: &Period, enabled: bool, store: Option<&Path>, measure: bool, projects: ProjectMode) -> Result<(Facts, Option<CacheStats>), SourceError> {
     let db = recap::open(path)?;
     let workers = fanout::configured_workers();
     if enabled {
-        return read_cached(&db, path, period, configured_skim(), CacheOptions { store, workers, measure });
+        return read_cached(&db, path, period, configured_skim(), CacheOptions { store, workers, measure, projects });
     }
     let facts = if workers == 1 {
-        read_from(&db, path, period)?
+        read_from_with(&db, path, period, projects)?
     } else {
-        read_parallel(db, path, period, workers, configured_skim())?
+        read_parallel(db, path, period, workers, configured_skim(), projects)?
     };
     Ok((facts, None))
 }
@@ -861,6 +911,7 @@ struct CacheOptions<'a> {
     store: Option<&'a Path>,
     workers: usize,
     measure: bool,
+    projects: ProjectMode,
 }
 
 fn read_cached(db: &Connection, path: &Path, period: &Period, skim: Option<skim::Mode>, options: CacheOptions<'_>) -> Result<(Facts, Option<CacheStats>), SourceError> {
@@ -876,7 +927,7 @@ fn read_cached_before_workers(db: &Connection, path: &Path, period: &Period, ski
     let result = match probe.and_then(|probe| probe.open(db)) {
         Some(mut cache) => read_with_cache(db, path, period, skim, &mut cache, options, before_workers)
             .map(|(facts, stats)| (facts, Some(stats))),
-        None => read(db, period, skim).map(|facts| (facts, None)),
+        None => read(db, period, skim, options.projects).map(|facts| (facts, None)),
     };
     let ended = transaction.rollback();
     let result = result.map_err(fail)?;
@@ -1020,6 +1071,9 @@ fn read_with_cache(db: &Connection, path: &Path, period: &Period, skim: Option<s
         stats.rows.add(read.rows);
     }
     facts.first_record = first_record(db, &sql.first_record)?;
+    if options.projects.is_by_project() {
+        facts.projects = Some(projects::read_thread_lookup(db, sql.child_column)?);
+    }
     stats.written = cache.write_many(run_entry::KIND, run_entry::VERSION, &entries);
     Ok((facts, stats))
 }
@@ -1171,7 +1225,7 @@ impl fanout::Reader for CallReader<'_> {
 
 // The lists and coverage use one snapshot, separate from the workers' snapshots
 // (see fanout). T3 can commit after the list read, so the report can mix states.
-fn read_parallel(db: Connection, path: &Path, period: &Period, workers: usize, skim: Option<skim::Mode>) -> Result<Facts, SourceError> {
+fn read_parallel(db: Connection, path: &Path, period: &Period, workers: usize, skim: Option<skim::Mode>, projects: ProjectMode) -> Result<Facts, SourceError> {
     let fail = |e| source_error(path, e);
     program::register(&db).map_err(fail)?;
     let (from, to) = (iso(period.start()), iso(period.until()));
@@ -1179,6 +1233,11 @@ fn read_parallel(db: Connection, path: &Path, period: &Period, workers: usize, s
     let sql = source_queries(&lists, skim).map_err(fail)?;
     let scopes = call_scopes(&lists, &sql, &from, &to).map_err(fail)?;
     let first_record = first_record(&lists, &sql.first_record).map_err(fail)?;
+    let projects = if projects.is_by_project() {
+        Some(projects::read_thread_lookup(&lists, sql.child_column).map_err(fail)?)
+    } else {
+        None
+    };
     lists.rollback().map_err(fail)?;
     drop(db);
 
@@ -1190,7 +1249,7 @@ fn read_parallel(db: Connection, path: &Path, period: &Period, workers: usize, s
             kind: "schema", path: path.to_owned(), detail: format!("could not start a Tools worker: {error}"),
         },
     })?;
-    Ok(Facts { calls: batches.into_iter().flatten().collect(), first_record })
+    Ok(Facts { calls: batches.into_iter().flatten().collect(), first_record, projects })
 }
 
 // ── The report ──────────────────────────────────────────────────────────────
@@ -1293,18 +1352,44 @@ fn when(local: Local, stamp: f64, span: Span) -> String {
     }
 }
 
-pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Tools {
-    let hi = period.until();
-    let days_elapsed = period.days.windows(2).filter(|d| d[0] < hi).count() as u32;
-    let days_recorded = facts.first_record.map_or(0, |first| {
-        period.days.windows(2).filter(|d| d[0] < hi && d[1] > first).count() as u32
-    });
-    let mut report = Tools {
-        period: period.span, from: local_date(local, period.start()), to: local_date(local, period.last_day()),
-        so_far: period.so_far, days: period.len() as u32, days_elapsed, days_recorded,
-        lengths: buckets(), min_for_rate: MIN_FOR_RATE,
+struct CallSummary {
+    calls: u32,
+    ms: f64,
+    busy_ms: f64,
+    failed: u32,
+    open: u32,
+    closed_together: u32,
+    threads: u32,
+    without_run: u32,
+    commands: Commands,
+    kinds: Vec<Row>,
+    programs: Vec<Row>,
+    tools: Vec<Row>,
+    lengths: Vec<Bucket>,
+    providers: Vec<Provider>,
+    longest: Vec<Long>,
+}
+
+/// Shared call aggregation engine used for both the global Tools report and each per-project
+/// bucket. Global passes `include_detail = true`; per-project passes `include_detail = false`
+/// to keep payloads lean while preserving identical summary math.
+fn summarize_calls(calls: &[&Call], period: &Period, local: Local, include_detail: bool) -> CallSummary {
+    let mut out = CallSummary {
+        calls: 0,
+        ms: 0.,
+        busy_ms: 0.,
+        failed: 0,
+        open: 0,
+        closed_together: 0,
+        threads: 0,
+        without_run: 0,
         commands: Commands { listed: program::PROGRAMS.len() as u32, ..Commands::default() },
-        ..Tools::default()
+        kinds: vec![],
+        programs: vec![],
+        tools: vec![],
+        lengths: if include_detail { buckets() } else { vec![] },
+        providers: vec![],
+        longest: vec![],
     };
     let mut kinds: BTreeMap<_, RowStats<'_>> = BTreeMap::new();
     let mut programs: BTreeMap<_, RowStats<'_>> = BTreeMap::new();
@@ -1313,41 +1398,43 @@ pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Tools {
     let mut threads: BTreeMap<&str, Vec<_>> = BTreeMap::new();
     let mut ended = vec![];
     let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (i, call) in facts.calls.iter().enumerate() {
+    for (i, call) in calls.iter().enumerate() {
         if call.length().is_some() { groups.entry(&call.thread).or_default().push(i); }
     }
-    let mut closed = vec![false; facts.calls.len()];
+    let mut closed = vec![false; calls.len()];
     for indices in groups.values_mut() {
-        indices.sort_by(|&a, &b| facts.calls[a].end.unwrap().total_cmp(&facts.calls[b].end.unwrap()));
+        indices.sort_by(|&a, &b| calls[a].end.unwrap().total_cmp(&calls[b].end.unwrap()));
         let mut first = 0;
         while first < indices.len() {
             let mut last = first + 1;
-            let end = facts.calls[indices[first]].end.unwrap();
-            while last < indices.len() && facts.calls[indices[last]].end.unwrap() == end { last += 1; }
+            let end = calls[indices[first]].end.unwrap();
+            while last < indices.len() && calls[indices[last]].end.unwrap() == end { last += 1; }
             let starts = &indices[first..last];
-            let min = starts.iter().map(|&i| facts.calls[i].start).fold(f64::INFINITY, f64::min);
-            let max = starts.iter().map(|&i| facts.calls[i].start).fold(f64::NEG_INFINITY, f64::max);
+            let min = starts.iter().map(|&i| calls[i].start).fold(f64::INFINITY, f64::min);
+            let max = starts.iter().map(|&i| calls[i].start).fold(f64::NEG_INFINITY, f64::max);
             if starts.len() >= 2 && max - min > 1000. { for &i in starts { closed[i] = true; } }
             first = last;
         }
     }
-    for (i, call) in facts.calls.iter().enumerate() {
+    for (i, &call) in calls.iter().enumerate() {
         let closed = closed[i];
         let length = if closed { None } else { call.length() };
         let time = length.unwrap_or(0.);
         let failed = u32::from(call.failed);
-        report.calls += 1;
-        report.ms += time;
-        report.failed += failed;
-        report.open += u32::from(call.length().is_none());
-        report.closed_together += u32::from(closed);
-        report.without_run += u32::from(call.run.is_none());
+        out.calls += 1;
+        out.ms += time;
+        out.failed += failed;
+        out.open += u32::from(call.length().is_none());
+        out.closed_together += u32::from(closed);
+        out.without_run += u32::from(call.run.is_none());
         kinds.entry(call.kind).or_default().add(call, closed);
         let spans = threads.entry(&call.thread).or_default();
         if let Some(length) = length {
             spans.push((call.start, call.start + length));
-            add_length(&mut report.lengths, length);
-            ended.push((call, length));
+            if include_detail {
+                add_length(&mut out.lengths, length);
+                ended.push((call, length));
+            }
         }
 
         let provider = providers.entry(call.provider.as_str()).or_insert_with(|| Provider { provider: call.provider.clone(), ..Provider::default() });
@@ -1357,7 +1444,7 @@ pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Tools {
         provider.closed_together += u32::from(closed);
         if call.kind == Kind::Shell {
             let chained = u32::from(call.programs.len() >= 2);
-            let commands = &mut report.commands;
+            let commands = &mut out.commands;
             commands.exits.add(call.exit, call.failed);
             provider.exits.add(call.exit, call.failed);
             commands.calls += 1;
@@ -1372,45 +1459,102 @@ pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Tools {
             }
             provider.commands += 1;
             provider.commands_failed += failed;
-            let row = programs.entry(call.label).or_default();
-            row.add(call, closed);
-            row.chained += chained;
-            for &program in &call.programs {
-                programs.entry(Some(program)).or_default().appears_in += 1;
+            if include_detail {
+                let row = programs.entry(call.label).or_default();
+                row.add(call, closed);
+                row.chained += chained;
+                for &program in &call.programs {
+                    programs.entry(Some(program)).or_default().appears_in += 1;
+                }
             }
-        } else {
+        } else if include_detail {
             tools.entry((call.kind, call.server.as_deref(), call.name.as_deref())).or_default().add(call, closed);
         }
     }
 
-    report.threads = threads.len() as u32;
-    report.busy_ms = threads.into_values().fold(0., |sum, spans| sum + busy(spans));
-    report.kinds = kinds.into_iter().map(|(kind, stats)| stats.finish(kind, None, None)).collect();
-    report.programs = programs.into_iter().map(|(name, stats)| stats.finish(Kind::Shell, None, name)).collect();
-    report.tools = tools.into_iter().map(|((kind, server, name), stats)| stats.finish(kind, server, name)).collect();
-    sort_rows(&mut report.kinds);
-    sort_rows(&mut report.programs);
-    sort_rows(&mut report.tools);
-    report.providers = providers.into_values().collect();
-    report.providers.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.provider.cmp(&b.provider)));
-    ended.sort_by(|(a, a_ms), (b, b_ms)| b_ms.total_cmp(a_ms).then_with(|| a.start.total_cmp(&b.start)));
-    report.longest = ended.into_iter().take(10).map(|(call, length)| Long {
-        kind: call.kind, name: call.name().map(str::to_owned), server: call.server.clone(),
-        ms: length, failed: call.failed, provider: call.provider.clone(), thread: call.thread.clone(),
-        run: call.run.clone(), started: call.start, when: when(local, call.start, period.span),
-        exit: if call.kind == Kind::Shell { call.exit } else { None },
-    }).collect();
-    report
+    out.threads = threads.len() as u32;
+    out.busy_ms = threads.into_values().fold(0., |sum, spans| sum + busy(spans));
+    out.kinds = kinds.into_iter().map(|(kind, stats)| stats.finish(kind, None, None)).collect();
+    sort_rows(&mut out.kinds);
+    out.providers = providers.into_values().collect();
+    out.providers.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.provider.cmp(&b.provider)));
+    if include_detail {
+        out.programs = programs.into_iter().map(|(name, stats)| stats.finish(Kind::Shell, None, name)).collect();
+        out.tools = tools.into_iter().map(|((kind, server, name), stats)| stats.finish(kind, server, name)).collect();
+        sort_rows(&mut out.programs);
+        sort_rows(&mut out.tools);
+        ended.sort_by(|(a, a_ms), (b, b_ms)| b_ms.total_cmp(a_ms).then_with(|| a.start.total_cmp(&b.start)));
+        out.longest = ended.into_iter().take(10).map(|(call, length)| Long {
+            kind: call.kind, name: call.name().map(str::to_owned), server: call.server.clone(),
+            ms: length, failed: call.failed, provider: call.provider.clone(), thread: call.thread.clone(),
+            run: call.run.clone(), started: call.start, when: when(local, call.start, period.span),
+            exit: if call.kind == Kind::Shell { call.exit } else { None },
+        }).collect();
+    }
+    out
+}
+
+pub fn summarize(facts: &Facts, period: &Period, local: Local) -> Tools {
+    let hi = period.until();
+    let days_elapsed = period.days.windows(2).filter(|d| d[0] < hi).count() as u32;
+    let days_recorded = facts.first_record.map_or(0, |first| {
+        period.days.windows(2).filter(|d| d[0] < hi && d[1] > first).count() as u32
+    });
+    let all_calls: Vec<&Call> = facts.calls.iter().collect();
+    let global = summarize_calls(&all_calls, period, local, true);
+    let by_project = facts.projects.as_ref().map(|lookup| {
+        let mut partitions: BTreeMap<ProjectKey, Vec<&Call>> = BTreeMap::new();
+        for call in &facts.calls {
+            partitions.entry(lookup.project_for(&call.thread)).or_default().push(call);
+        }
+        partitions
+            .into_iter()
+            .map(|(key, calls)| {
+                let summary = summarize_calls(&calls, period, local, false);
+                let title = lookup.title_for(&key);
+                ProjectTools {
+                    project_id: key.0,
+                    title,
+                    calls: summary.calls,
+                    ms: summary.ms,
+                    busy_ms: summary.busy_ms,
+                    failed: summary.failed,
+                    open: summary.open,
+                    closed_together: summary.closed_together,
+                    threads: summary.threads,
+                    without_run: summary.without_run,
+                    commands: summary.commands,
+                    kinds: summary.kinds,
+                    providers: summary.providers,
+                }
+            })
+            .collect()
+    });
+    Tools {
+        period: period.span, from: local_date(local, period.start()), to: local_date(local, period.last_day()),
+        so_far: period.so_far, days: period.len() as u32, days_elapsed, days_recorded,
+        calls: global.calls, ms: global.ms, busy_ms: global.busy_ms, failed: global.failed,
+        open: global.open, closed_together: global.closed_together, threads: global.threads,
+        without_run: global.without_run, commands: global.commands, kinds: global.kinds,
+        programs: global.programs, tools: global.tools, lengths: global.lengths,
+        providers: global.providers, longest: global.longest, min_for_rate: MIN_FOR_RATE,
+        by_project,
+    }
 }
 
 // ── A made-up week or month ──────────────────────────────────────────────────
 
 pub fn demo(period: &Period, local: Local) -> Result<Tools, SourceError> {
+    demo_with(period, local, ProjectMode::Global)
+}
+
+/// [`demo`], optionally including a per-project breakdown.
+pub fn demo_with(period: &Period, local: Local, projects: ProjectMode) -> Result<Tools, SourceError> {
     let path = Path::new(":memory:");
     let fail = |e| source_error(path, e);
     let db = Connection::open_in_memory().map_err(fail)?;
     demo_fill(&db, period).map_err(fail)?;
-    Ok(summarize(&read_with(&db, path, period, skim::choice(None))?, period, local))
+    Ok(summarize(&read_with_projects(&db, path, period, skim::choice(None), projects)?, period, local))
 }
 
 // Copies recap::chance for a repeatable draw in [0, 1).
@@ -1486,6 +1630,7 @@ fn demo_fill(db: &Connection, period: &Period) -> rusqlite::Result<()> {
             0x8000 | (word(40_009) & 0x3fff), word(50_021) >> 16, suffix)
     };
     db.execute_batch(DEMO_SCHEMA)?;
+    projects::fill_demo_projects(db)?;
     db.execute_batch(&format!("CREATE INDEX demo_items_by_thread ON {P}turn_items(thread_id, run_id); BEGIN"))?;
     let mut threads = db.prepare(&format!("INSERT INTO {P}threads(thread_id,payload_json) VALUES(?1,?2)"))?;
     let mut runs = db.prepare(&format!("INSERT INTO {P}runs(run_id,thread_id,ordinal,payload_json,requested_at) VALUES(?1,?2,1,?3,?4)"))?;
@@ -1521,7 +1666,7 @@ fn demo_fill(db: &Connection, period: &Period) -> rusqlite::Result<()> {
             }
             let created = iso(first);
             let lineage = if native { json!({"relationshipToParent": "subagent"}) } else { json!(null) };
-            threads.execute(params![thread, json!({"providerInstanceId": provider, "createdAt": created,
+            threads.execute(params![thread, json!({"projectId": format!("p{}", lane % 9), "providerInstanceId": provider, "createdAt": created,
                 "updatedAt": iso(period.days[day + 1]), "lineage": lineage}).to_string()])?;
             if let Some(run) = &run {
                 runs.execute(params![run, thread, json!({"providerInstanceId": provider}).to_string(), created])?;
@@ -1664,7 +1809,7 @@ fn demo_fill(db: &Connection, period: &Period) -> rusqlite::Result<()> {
     let first = period.start() + 8. * HOUR;
     if first + 4. * 60_000. < period.until() {
         let thread = thread_id((PER_DAY.len() * LANES * 5) as u64);
-        threads.execute(params![thread, json!({"providerInstanceId":"grok", "createdAt":iso(first), "updatedAt":iso(first + HOUR)}).to_string()])?;
+        threads.execute(params![thread, json!({"projectId":"p1", "providerInstanceId":"grok", "createdAt":iso(first), "updatedAt":iso(first + HOUR)}).to_string()])?;
         runs.execute(params!["closed-run", thread, json!({"providerInstanceId":"grok"}).to_string(), iso(first)])?;
         let end = (first + HOUR <= period.until()).then(|| iso(first + HOUR));
         let status = if end.is_some() { "completed" } else { "running" };
@@ -1751,7 +1896,7 @@ mod tests {
             fn cached(&self, period: &Period, mode: Option<skim::Mode>, workers: usize) -> (Tools, Option<CacheStats>) {
                 let db = self.source_db();
                 self.settle(&db);
-                let (facts, stats) = read_cached(&db, &self.source, period, mode, CacheOptions { store: Some(&self.store), workers, measure: true }).unwrap();
+                let (facts, stats) = read_cached(&db, &self.source, period, mode, CacheOptions { store: Some(&self.store), workers, measure: true, projects: ProjectMode::Global }).unwrap();
                 assert!(db.is_autocommit());
                 (summarize(&facts, period, &utc), stats)
             }
@@ -1953,7 +2098,7 @@ mod tests {
                 item(&db, 1, (THREAD, Some(RUN)), "command_execution", "completed", timing(t, Some(1000.), "input", "cargo test"));
                 item(&db, 2, (THREAD, Some("finished-with-open-call")), "dynamic_tool", "running", timing(t, None, "toolName", "Read"));
                 let files = Files::fixture(&db);
-                let (_, closed) = load_file(&files.source, &period, cache_enabled(Some("1"), Some("1")), Some(&files.store), false).unwrap();
+                let (_, closed) = load_file(&files.source, &period, cache_enabled(Some("1"), Some("1")), Some(&files.store), false, ProjectMode::Global).unwrap();
                 assert_eq!(cache_diagnostic(closed), "loupe: cache: not used");
                 assert!(!files.store.exists());
                 let (report, first) = files.cached(&period, FULL, workers);
@@ -2096,7 +2241,7 @@ mod tests {
                     Ok(source_calls[(ordinal - 1) as usize].take())
                 }).unwrap();
                 assert_eq!(read, [2, 3, 4]);
-                let actual = summarize(&Facts { calls: merged, first_record: Some(period.start() + HOUR) }, &period, &utc);
+                let actual = summarize(&Facts { calls: merged, first_record: Some(period.start() + HOUR), projects: None }, &period, &utc);
                 check_equal(&files.direct(&period, FULL), &actual);
             });
             assert_absent(&fs::read(&files.store).unwrap(), &["Read", "unlisted-tool", "read", "secret-server", RUN, THREAD]);
@@ -2153,8 +2298,8 @@ mod tests {
             let main = files.source_db();
             register_call_functions(&main, FULL).unwrap();
             let (old, cached, stats) = files.with_store(&main, |store| {
-                let old = summarize(&read(&main, &period, FULL).unwrap(), &period, &utc);
-                let options = CacheOptions { store: Some(&files.store), workers: 2, measure: false };
+                let old = summarize(&read(&main, &period, FULL, ProjectMode::Global).unwrap(), &period, &utc);
+                let options = CacheOptions { store: Some(&files.store), workers: 2, measure: false, projects: ProjectMode::Global };
                 let (facts, stats) = read_with_cache(&main, &files.source, &period, FULL, store, options, || {
                     writer.execute(&format!("UPDATE {P}turn_items SET payload_json=json_set(payload_json,'$.completedAt',?1)"),
                         [iso(t + 9000.)]).unwrap();
@@ -2175,7 +2320,7 @@ mod tests {
     fn utc(_: i64) -> Option<crate::platform::LocalTime> { None }
 
     fn load_uncached_for_test(path: &Path, period: &Period, local: Local) -> Result<Tools, SourceError> {
-        let (facts, _) = load_file(path, period, false, None, false)?;
+        let (facts, _) = load_file(path, period, false, None, false, ProjectMode::Global)?;
         Ok(summarize(&facts, period, local))
     }
 
@@ -2617,7 +2762,7 @@ mod tests {
         db.pragma_update(None, "query_only", false).unwrap();
         db.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
         for mode in [skim::choice(Some("off")), skim::choice(None), skim::choice(Some("early")), skim::choice(Some("head"))] {
-            let facts = read_parallel(recap::open(&path).unwrap(), &path, &period, 4, mode).unwrap();
+            let facts = read_parallel(recap::open(&path).unwrap(), &path, &period, 4, mode, ProjectMode::Global).unwrap();
             assert!(!format!("{facts:?}").contains("never"), "{mode:?}");
             let report = summarize(&facts, &period, &utc);
             assert!(!serde_json::to_string(&report).unwrap().contains("never"), "{mode:?}");
@@ -2724,7 +2869,7 @@ mod tests {
         let facts = if workers == 1 {
             read_with(&db, path, period, mode)
         } else {
-            read_parallel(db, path, period, workers, mode)
+            read_parallel(db, path, period, workers, mode, ProjectMode::Global)
         }.unwrap();
         summarize(&facts, period, &utc)
     }
@@ -2845,7 +2990,7 @@ mod tests {
         let serial = read_with(&recap::open(&path).unwrap(), &path, &period, None).unwrap_err();
         for mode in [None, Some(skim::Mode::Full), Some(skim::Mode::Early)] {
             let same_mode = read_with(&recap::open(&path).unwrap(), &path, &period, mode).unwrap_err();
-            let parallel = read_parallel(recap::open(&path).unwrap(), &path, &period, 4, mode).unwrap_err();
+            let parallel = read_parallel(recap::open(&path).unwrap(), &path, &period, 4, mode, ProjectMode::Global).unwrap_err();
             assert_eq!((parallel.kind, parallel.detail), (serial.kind, same_mode.detail), "{mode:?}");
         }
         let disk = recap::open(&path).unwrap();
@@ -3265,5 +3410,243 @@ mod tests {
                 assert!(!plan.iter().any(|step| step.contains("TEMP B-TREE")), "{mode:?} {plan:?}");
             }
         }
+    }
+
+    #[test]
+    fn by_project_matches_global_handles_children_fallbacks_and_privacy() {
+        let db = fixture();
+        db.execute_batch(
+            "CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace_root TEXT NOT NULL, deleted_at TEXT);
+             INSERT INTO projection_projects VALUES('p0', 'No project', '/secret/never-read/p0', NULL);
+             INSERT INTO projection_projects VALUES('p1', 'Loupe\tApp', '/secret/never-read/p1', NULL);
+             INSERT INTO projection_projects VALUES('p2', 'Deleted Proj', '/secret/never-read/p2', '2026-11-01T00:00:00.000Z');
+             INSERT INTO projection_projects VALUES('p3', '  ', '/secret/never-read/p3', NULL);",
+        ).unwrap();
+
+        let period = week();
+        let t = period.start() + HOUR;
+        let put_thread = |id: &str, pid: Option<&str>, provider: &str, child: bool| {
+            let mut body = json!({
+                "providerInstanceId": provider,
+                "createdAt": iso(t),
+                "updatedAt": iso(t + HOUR),
+                "lineage": if child { json!({"relationshipToParent": "subagent"}) } else { json!(null) },
+            });
+            if let Some(pid) = pid {
+                body["projectId"] = json!(pid);
+            }
+            db.execute(&format!("INSERT INTO {P}threads(thread_id,payload_json) VALUES(?1,?2)"), params![id, body.to_string()]).unwrap();
+        };
+
+        put_thread("t_scratch", Some("p0"), "claudeAgent", false);
+        put_thread("t_p1", Some("p1"), "codex", false);
+        put_thread("t_p2_lineage_child", Some("p2"), "claudeAgent", true);
+        put_thread("t_p3_blank_title", Some("p3"), "codex", false);
+        put_thread("t_missing_proj", Some("p7"), "codex", false);
+        put_thread("t_null_proj", None, "claudeAgent", false);
+        put_thread("t_blank_proj", Some("   "), "codex", false);
+
+        run(&db, "r_scratch", "t_scratch", "claudeAgent", t, Some(t + HOUR));
+        run(&db, "r_p1", "t_p1", "codex", t, Some(t + HOUR));
+        run(&db, "r_p3", "t_p3_blank_title", "codex", t, Some(t + HOUR));
+        run(&db, "r_p7", "t_missing_proj", "codex", t, Some(t + HOUR));
+        run(&db, "r_null", "t_null_proj", "claudeAgent", t, Some(t + HOUR));
+        run(&db, "r_blank", "t_blank_proj", "codex", t, Some(t + HOUR));
+        // Run on a thread row missing from projection_threads -> projectless bucket.
+        run(&db, "r_orphan", "t_orphan_missing", "codex", t, Some(t + HOUR));
+
+        // Subagent whose child_thread_id row is MISSING from projection_threads: must inherit parent t_p1's project (p1).
+        db.execute(
+            &format!("INSERT INTO {P}subagents VALUES('s_missing_child','t_p1',?1)"),
+            [json!({"childThreadId":"t_native_child_missing","startedAt":iso(t),"completedAt":iso(t + 10_000.)}).to_string()],
+        ).unwrap();
+
+        item(&db, 1, ("t_scratch", Some("r_scratch")), "command_execution", "completed", timing(t, Some(1000.), "input", "git status"));
+        item(&db, 2, ("t_p1", Some("r_p1")), "command_execution", "failed", json!({"startedAt":iso(t),"completedAt":iso(t + 2000.),"input":"cargo test","exitCode":101}));
+        // Native child call with run_id IS NULL and missing thread row -> attributed to p1 via parent t_p1!
+        item(&db, 3, ("t_native_child_missing", None), "file_change", "completed", timing(t + 500., Some(1500.), "toolName", ""));
+        // Lineage child call with run_id IS NULL and own thread row in p2 -> attributed to p2!
+        item(&db, 4, ("t_p2_lineage_child", None), "command_execution", "completed", timing(t, Some(3000.), "input", "rg needle"));
+        item(&db, 5, ("t_p3_blank_title", Some("r_p3")), "web_search", "completed", timing(t, Some(500.), "toolName", ""));
+        item(&db, 6, ("t_missing_proj", Some("r_p7")), "file_search", "completed", timing(t, Some(700.), "toolName", ""));
+        item(&db, 7, ("t_null_proj", Some("r_null")), "command_execution", "completed", timing(t, Some(400.), "input", "ls"));
+        item(&db, 8, ("t_blank_proj", Some("r_blank")), "command_execution", "completed", timing(t, Some(600.), "input", "cat a"));
+        item(&db, 9, ("t_orphan_missing", Some("r_orphan")), "file_change", "completed", timing(t, Some(800.), "toolName", ""));
+
+        // Vacuum to a file before read_from sets PRAGMA query_only=true on `db`.
+        let dir = Scratch::new();
+        let path = dir.0.join("tools-by-project.sqlite");
+        db.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+
+        let global = summarize(&read_from(&db, Path::new("test"), &period).unwrap(), &period, &utc);
+        assert!(global.by_project.is_none());
+        let global_json = printed_json(&global).unwrap();
+        assert!(!global_json.contains("by_project"));
+
+        let with_projects = summarize(&read_from_with(&db, Path::new("test"), &period, ProjectMode::ByProject).unwrap(), &period, &utc);
+        let mut stripped = with_projects.clone();
+        stripped.by_project = None;
+        assert_eq!(stripped, global);
+
+        // Verify JSON round-trip, schema: 1 first, by_project last, lean fields only, and zero workspace_root leakage.
+        let json_text = printed_json(&with_projects).unwrap();
+        assert!(json_text.starts_with("{\n  \"schema\": 1,\n"));
+        assert!(json_text.rfind("\"by_project\":").unwrap() > json_text.rfind("\"min_for_rate\":").unwrap());
+        assert!(!json_text.contains("never-read"));
+        assert!(!json_text.contains("workspace_root"));
+        let round_trip: Tools = serde_json::from_str(&serde_json::to_string(&with_projects).unwrap()).unwrap();
+        assert_eq!(round_trip, with_projects);
+
+        let value: Value = serde_json::from_str(&json_text).unwrap();
+        let first_entry = value["by_project"][0].as_object().unwrap();
+        for omitted in ["programs", "tools", "lengths", "longest"] {
+            assert!(!first_entry.contains_key(omitted), "per-project Tools must omit {omitted}");
+        }
+
+        let entries = with_projects.by_project.as_ref().unwrap();
+        let ids: Vec<Option<&str>> = entries.iter().map(|e| e.project_id.as_deref()).collect();
+        assert_eq!(ids, vec![Some("p0"), Some("p1"), Some("p2"), Some("p3"), Some("p7"), None]);
+
+        let find = |id: Option<&str>| entries.iter().find(|e| e.project_id.as_deref() == id).unwrap();
+        assert_eq!(find(Some("p0")).title.as_deref(), Some("No project"));
+        assert_eq!(find(Some("p1")).title.as_deref(), Some("Loupe App"));
+        assert_eq!(find(Some("p2")).title.as_deref(), Some("Deleted Proj"));
+        assert_eq!(find(Some("p3")).title, None);
+        assert_eq!(find(Some("p7")).title, None);
+        assert_eq!(find(None).title, None);
+
+        // p1 gets both t_p1's run call and its missing-thread native child's run_id IS NULL call.
+        assert_eq!(find(Some("p1")).calls, 2);
+        assert_eq!(find(Some("p1")).without_run, 1);
+        assert_eq!(find(Some("p1")).failed, 1);
+        assert_eq!(find(Some("p1")).commands.exits.other, 1);
+        // p2 gets the lineage child's run_id IS NULL call.
+        assert_eq!(find(Some("p2")).calls, 1);
+        assert_eq!(find(Some("p2")).without_run, 1);
+        // Projectless combines NULL, blank, and missing thread row.
+        assert_eq!(find(None).calls, 3);
+        assert_eq!(find(None).threads, 3);
+
+        // Additivity across projects matches global totals.
+        assert_eq!(entries.iter().map(|e| e.calls).sum::<u32>(), global.calls);
+        assert!((entries.iter().map(|e| e.ms).sum::<f64>() - global.ms).abs() < 1e-6);
+        assert!((entries.iter().map(|e| e.busy_ms).sum::<f64>() - global.busy_ms).abs() < 1e-6);
+        assert_eq!(entries.iter().map(|e| e.failed).sum::<u32>(), global.failed);
+        assert_eq!(entries.iter().map(|e| e.open).sum::<u32>(), global.open);
+        assert_eq!(entries.iter().map(|e| e.threads).sum::<u32>(), global.threads);
+        assert_eq!(entries.iter().map(|e| e.without_run).sum::<u32>(), global.without_run);
+        assert_eq!(entries.iter().map(|e| e.commands.calls).sum::<u32>(), global.commands.calls);
+
+        // Parallel workers + skim modes all produce the exact same by_project report.
+        for workers in [1, 4] {
+            for mode in [None, Some(skim::Mode::Full), Some(skim::Mode::Head)] {
+                let conn = recap::open(&path).unwrap();
+                let facts = if workers == 1 {
+                    read_with_projects(&conn, &path, &period, mode, ProjectMode::ByProject).unwrap()
+                } else {
+                    read_parallel(conn, &path, &period, workers, mode, ProjectMode::ByProject).unwrap()
+                };
+                assert_eq!(summarize(&facts, &period, &utc), with_projects, "workers={workers} mode={mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn default_tools_never_queries_projection_projects_and_empty_by_project_is_empty_array() {
+        let db = fixture();
+        // A broken projection_projects view proves default Tools never queries it at all.
+        db.execute_batch("CREATE VIEW projection_projects AS SELECT 1 FROM missing_table_never_queried").unwrap();
+        let period = week();
+        let t = period.start() + HOUR;
+        thread(&db, "t1", "codex", t, t + HOUR, false);
+        run(&db, "r1", "t1", "codex", t, Some(t + HOUR));
+        item(&db, 1, ("t1", Some("r1")), "command_execution", "completed", timing(t, Some(1000.), "input", "git diff"));
+
+        let global = read_from(&db, Path::new("test"), &period).unwrap();
+        assert_eq!(global.calls.len(), 1);
+        assert!(read_from_with(&db, Path::new("test"), &period, ProjectMode::ByProject).is_err());
+
+        // Empty DB with --by-project emits by_project: [].
+        let empty_db = fixture();
+        let empty = summarize(&read_from_with(&empty_db, Path::new("empty"), &period, ProjectMode::ByProject).unwrap(), &period, &utc);
+        assert_eq!(empty.by_project, Some(vec![]));
+        let json: Value = serde_json::from_str(&printed_json(&empty).unwrap()).unwrap();
+        assert_eq!(json["by_project"], json!([]));
+
+        // Demo with --by-project matches global once stripped and never leaks workspace_root.
+        let demo_global = demo(&period, &utc).unwrap();
+        let demo_proj = demo_with(&period, &utc, ProjectMode::ByProject).unwrap();
+        let mut stripped = demo_proj.clone();
+        stripped.by_project = None;
+        assert_eq!(stripped, demo_global);
+        assert!(demo_proj.by_project.as_ref().unwrap().len() >= 5);
+        assert!(!printed_json(&demo_proj).unwrap().contains("never-read"));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn by_project_cache_reflects_live_project_rename_and_thread_move() {
+        let period = week();
+        let db = fixture();
+        db.execute_batch(
+            "CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace_root TEXT NOT NULL, deleted_at TEXT);
+             INSERT INTO projection_projects VALUES('p1', 'Alpha', '/secret/never-read/p1', NULL);
+             INSERT INTO projection_projects VALUES('p2', 'Beta', '/secret/never-read/p2', NULL);",
+        ).unwrap();
+        let t = period.start() + HOUR;
+        for (tid, pid, rid, ord) in [("t1", "p1", "r1", 1), ("t2", "p2", "r2", 2)] {
+            db.execute(
+                &format!("INSERT INTO {P}threads(thread_id,payload_json) VALUES(?1,?2)"),
+                params![tid, json!({"projectId":pid,"providerInstanceId":"codex","createdAt":iso(t),"updatedAt":iso(t + HOUR)}).to_string()],
+            ).unwrap();
+            run(&db, rid, tid, "codex", t, Some(t + HOUR));
+            item(&db, ord, (tid, Some(rid)), "command_execution", "completed", timing(t, Some(1500.), "input", "git status"));
+        }
+        db.execute_batch(&format!(
+            "ALTER TABLE {P}runs ADD COLUMN status TEXT;
+             UPDATE {P}runs SET status = 'completed';
+             UPDATE {P}runs SET payload_json = json_set(payload_json, '$.status', 'completed');"
+        )).unwrap();
+        let dir = Scratch::new();
+        let source = dir.0.join("tools-cache-proj.sqlite");
+        let store = dir.0.join("cache/insights.sqlite3");
+        db.execute("VACUUM INTO ?1", [source.to_str().unwrap()]).unwrap();
+
+        let direct = |mode: ProjectMode| {
+            summarize(&read_with_projects(&recap::open(&source).unwrap(), &source, &period, Some(skim::Mode::Full), mode).unwrap(), &period, &utc)
+        };
+        let cached = |mode: ProjectMode| {
+            let conn = recap::open(&source).unwrap();
+            for _ in 0..200 {
+                if probe_cache(&conn, &source, Some(&store)).is_some() { break; }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let (facts, stats) = read_cached(&conn, &source, &period, Some(skim::Mode::Full), CacheOptions {
+                store: Some(&store), workers: 2, measure: false, projects: mode,
+            }).unwrap();
+            (summarize(&facts, &period, &utc), stats.unwrap())
+        };
+
+        let (cold, cold_stats) = cached(ProjectMode::ByProject);
+        assert_eq!((cold_stats.hits, cold_stats.written), (0, 2));
+        assert_eq!(cold, direct(ProjectMode::ByProject));
+
+        let (warm, warm_stats) = cached(ProjectMode::ByProject);
+        assert_eq!((warm_stats.hits, warm_stats.written), (2, 0));
+        assert_eq!(warm, direct(ProjectMode::ByProject));
+
+        // Rename p1 and move t2 to p1; warm cache must reflect live project state.
+        let writer = Connection::open(&source).unwrap();
+        writer.execute("UPDATE projection_projects SET title='Alpha Renamed' WHERE project_id='p1'", []).unwrap();
+        writer.execute(&format!("UPDATE {P}threads SET payload_json=json_set(payload_json,'$.projectId','p1') WHERE thread_id='t2'"), []).unwrap();
+        drop(writer);
+
+        let (after, _) = cached(ProjectMode::ByProject);
+        assert_eq!(after, direct(ProjectMode::ByProject));
+        let entries = after.by_project.as_ref().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].project_id.as_deref(), Some("p1"));
+        assert_eq!(entries[0].title.as_deref(), Some("Alpha Renamed"));
+        assert_eq!(entries[0].calls, 2);
     }
 }
