@@ -143,7 +143,7 @@ The widget lives at the repository root (`manifest.json`, `Service.qml`, `BarWid
 
 ## Documentation
 
-`README.md` stays short: what it is, where it runs, the quickest install, and a feature list. Instructions and detail go in `docs/`: `vision.md`, `install.md`, `usage.md`, `features.md`, `how-it-works.md`, and `agents.md` for programs that read Loupe's output. A change to a command's output, its fields or its exit codes goes in `agents.md` too. When a release changes the version, the `v=` lines are in `README.md`, `docs/install.md` and `AGENTS.md`.
+`README.md` stays short and front-page focused: visual hero, what Loupe does, read-only boundary, quickest install (with the agent prompt), platform support, and doc links. Instructions and detail go in `docs/`: `vision.md`, `install.md`, `usage.md`, `features.md`, `how-it-works.md`, and `agents.md` for programs that read Loupe's output. A change to a command's output, its fields or its exit codes goes in `agents.md` too. When a release changes the version, the `v=` lines are in `README.md`, `docs/install.md` and `AGENTS.md`.
 
 ## Rules
 
@@ -226,4 +226,4 @@ Contributions are under the repository's license, MIT.
 
 `.github/workflows/windows-release.yml` is started by hand too. It runs `checks/scripts/package-windows.ps1` for `x86_64-pc-windows-msvc` on `windows-latest` and `aarch64-pc-windows-msvc` on `windows-11-arm`, and keeps each zip plus its `SHA256SUMS` as the run's artifact. Nothing is published. GitHub only starts a workflow by hand once it is on the default branch; until then, try it from a throwaway branch with a `push` trigger added. The C runtime is linked statically (`.cargo/config.toml`), so `loupe-term.exe` imports only Windows system DLLs; check with `llvm-objdump -p` after changing the build.
 
-A release is the tag `vVERSION` on a commit of `main`, with the archives from that commit's runs (two for Linux, one for macOS, two for Windows) and one `SHA256SUMS` file listing them all. The version is the one in `Cargo.toml`. The badge in `README.md` and the `v=` lines in `README.md`, `docs/install.md` and `AGENTS.md` name it too, so change them in the same commit. Publishing a release is the maintainer's step.
+A release is the tag `vVERSION` on a commit of `main`, with the archives from that commit's runs (two for Linux, one for macOS, two for Windows) and one `SHA256SUMS` file listing them all. The version is the one in `Cargo.toml`. The `v=` lines in `README.md`, `docs/install.md` and `AGENTS.md` name it too, so change them in the same commit (the README release badge updates from the latest GitHub release). Publishing a release is the maintainer's step.
